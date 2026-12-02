@@ -1,0 +1,119 @@
+# PR/커밋 메타데이터 컨벤션 강제.
+# 형식: 커밋 `[카테고리]: 한국어 명사형`, PR 제목 `[카테고리#이슈번호] 제목`, 브랜치 `{category}/#{이슈번호}/{kebab-요약}`.
+# 카테고리는 FEAT|FIX|REFAC|DOCS|CHORE (브랜치는 feature|fix|refactor|docs|chore). PR 본문 최상단에 `Closes #N` 하나.
+# 사용자 입력 (제목 · 브랜치) 은 셸 인젝션 방지를 위해 env 로만 넘긴다.
+name: ci-convention
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  pr-title-lint:
+    name: PR Title Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: check pr title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # 사용자 입력은 ::명령:: 줄 주입을 막도록 GitHub 이스케이프 (%25 · %0D · %0A) 후 출력한다.
+          esc() { local s=${1//'%'/%25}; s=${s//$'\r'/%0D}; printf '%s' "${s//$'\n'/%0A}"; }
+          # 형식: [카테고리#이슈번호] 제목 (콜론 없음). 개행이 있으면 grep 이 줄 단위로 통과시키므로 먼저 거부한다.
+          if [[ "$TITLE" != *$'\n'* && "$TITLE" != *$'\r'* ]] && printf '%s\n' "$TITLE" | grep -Eq '^\[(FEAT|FIX|REFAC|DOCS|CHORE)#[0-9]+\] .+'; then
+            echo "PR title ok: $TITLE"
+          else
+            echo "::error::PR 타이틀 형식 위반: '$(esc "$TITLE")' — '[카테고리#이슈번호] 제목' 형식이어야 합니다 (예: [CHORE#2] CI 구성). 카테고리: FEAT|FIX|REFAC|DOCS|CHORE"
+            exit 1
+          fi
+
+  commit-lint:
+    name: Commit Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: check commit messages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          set -euo pipefail
+          # 프로세스 치환은 gh 실패를 삼키므로 변수로 먼저 받는다.
+          # 커밋마다 정확히 한 줄 (M = 부모 2개 이상인 merge, C = 그 외 + 첫 줄) — 빈 메시지도 줄이 남아 개수 대조가 맞는다.
+          out=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+            --jq '.[] | if (.parents | length) >= 2 then "M" else "C\t" + (.commit.message | split("\n")[0]) end')
+          total=$(printf '%s\n' "$out" | grep -c .) || total=0
+          # 이 API 는 --paginate 로도 최대 250개만 준다 — 전체 수와 다르면 일부만 검사하게 되므로 실패.
+          if ! [[ "$COMMITS" =~ ^[0-9]+$ ]] || [ "$total" -lt 1 ] || [ "$total" -ne "$COMMITS" ]; then
+            echo "::error::PR 커밋 $COMMITS 개 중 $total 개만 가져왔습니다 (API 상한 250) — 커밋 메시지를 검증할 수 없습니다"
+            exit 1
+          fi
+          fail=0
+          # 사용자 입력은 ::명령:: 줄 주입을 막도록 GitHub 이스케이프 (%25 · %0D · %0A) 후 출력한다.
+          esc() { local s=${1//'%'/%25}; s=${s//$'\r'/%0D}; printf '%s' "${s//$'\n'/%0A}"; }
+          # IFS 를 비워 줄 전체를 보존한다.
+          while IFS= read -r line; do
+            [ "$line" = "M" ] && continue
+            msg=${line#C$'\t'}
+            if [[ "$msg" == *$'\r'* ]] || ! printf '%s\n' "$msg" | grep -Eq '^\[(FEAT|FIX|REFAC|DOCS|CHORE)\]: .+'; then
+              echo "::error::커밋 메시지 컨벤션 위반: '$(esc "$msg")' — '[카테고리]: 한국어 명사형' 형식이어야 합니다 (FEAT|FIX|REFAC|DOCS|CHORE)"
+              fail=1
+            fi
+          done <<< "$out"
+          exit "$fail"
+
+  linked-issue:
+    name: Linked Issue Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: check closing reference
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ github.event.repository.name }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          count=$(gh api graphql \
+            -f query='query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  closingIssuesReferences { totalCount }
+                }
+              }
+            }' \
+            -f owner="$OWNER" -f name="$NAME" -F number="$NUMBER" \
+            --jq '.data.repository.pullRequest.closingIssuesReferences.totalCount')
+          # null · 빈값 등 검증 불가 응답은 비교식 오류로 새어 통과하지 않도록 먼저 막는다.
+          if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+            echo "::error::closingIssuesReferences 응답을 해석할 수 없습니다: '$count'"
+            exit 1
+          fi
+          if [ "$count" -lt 1 ]; then
+            echo "::error::closing reference 가 없습니다 — 본문 최상단에 'Closes #N' 을 명시하세요 (base 는 main)"
+            exit 1
+          fi
+          echo "closing references: $count"
+
+  # 정보성 체크 — Required 로 등록하지 않는다.
+  branch-lint:
+    name: Branch Name Lint
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: check branch name
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          # 사용자 입력은 ::명령:: 줄 주입을 막도록 GitHub 이스케이프 (%25 · %0D · %0A) 후 출력한다.
+          esc() { local s=${1//'%'/%25}; s=${s//$'\r'/%0D}; printf '%s' "${s//$'\n'/%0A}"; }
+          if [[ "$BRANCH" != *$'\n'* && "$BRANCH" != *$'\r'* ]] && printf '%s\n' "$BRANCH" | grep -Eq '^(feature|fix|refactor|docs|chore)/#[0-9]+/[a-z0-9-]{1,30}$'; then
+            echo "branch name ok: $BRANCH"
+          else
+            echo "::warning::브랜치명이 컨벤션과 다릅니다: '$(esc "$BRANCH")' — '{카테고리}/#{이슈번호}/{kebab-요약}' 권장"
+            exit 1
+          fi
