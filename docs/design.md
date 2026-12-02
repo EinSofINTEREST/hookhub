@@ -24,7 +24,7 @@ hookhub 는 변경 감지기다. GitHub 를 폴링해 변경 (코멘트 · 리�
 - [추가 의존성 후보](#추가-의존성-후보)
 - [구현 순서](#구현-순서)
 
-저장소 안에는 아직 코드가 없다. Rust 골격 · 품질 게이트는 AgentWiki, 설정 위치 · env 우선 · 클라이언트 `token_file` · `127.0.0.1` 기본 bind 는 VirtualMem, 상태 디렉토리 (`~/.local/state/<name>`) 와 상주 데몬 + 짧은 CLI 구성은 codex-relay, 가짜 외부 서버를 axum 으로 띄우는 테스트 (`spawn_fake`) 는 AgentWiki 의 선례를 따른다.
+구현은 다음 선례를 따랐다. Rust 골격 · 품질 게이트는 AgentWiki, 설정 위치 · env 우선 · 클라이언트 `token_file` · `127.0.0.1` 기본 bind 는 VirtualMem, 상태 디렉토리 (`~/.local/state/<name>`) 와 상주 데몬 + 짧은 CLI 구성은 codex-relay, 가짜 외부 서버를 axum 으로 띄우는 테스트 (`spawn_fake`) 는 AgentWiki 의 선례를 따른다.
 
 표기: **[미확인]** = 설계가 기대는 미확인 전제. "[구현 전에 확인할 것](#구현-전에-확인할-것)" 절의 S 번호와 대응한다.
 
@@ -317,14 +317,14 @@ impl<P: Poller> Source for Polling<P> { /* 우선순위 큐 (next_due) 스케줄
 모든 경로는 `/v1` 아래, `Authorization: Bearer <token>` 필수, 본문 JSON.
 | 메서드 · 경로 | 용도 | 성공 | 주요 오류 |
 |---|---|---|---|
-| `GET /v1/status` | 버전 · GitHub 로그인 · 감시 저장소와 대상별 현재 주기 · 마지막 폴링 · 마지막 오류 · rate limit 잔량 · 구독 수 | 200 | 401 |
+| `GET /v1/status` | `version` · `github_login` · `subscriptions` (개수) · `watched_repos` · `max_seq` | 200 | 401 |
 | `GET /v1/subscriptions` · `GET /v1/subscriptions/{name}` | 목록 · 하나 (커서 · last_used · last_error) | 200 | 404 |
 | `PUT /v1/subscriptions/{name}` | 생성 (멱등). 같은 정의 200, 다른 정의 409, `?replace=true` 면 교체 (커서 유지) | 201 · 200 | 400 · 409 (`conflict` · `repo_limit`) |
 | `DELETE /v1/subscriptions/{name}` | 삭제 (감시 집합 재계산) | 204 | 404 |
 | `GET /v1/subscriptions/{name}/events?after=<seq>&wait=<초>&limit=<n>` | stream 구독 long-poll, `after` 가 ack ([7. 로컬 스트림 형태](#7-로컬-스트림-형태)) | 200 | 404 · 409 (webhook 구독) |
 | `GET /v1/events/{id 또는 seq}?raw=true` | 이벤트 하나 | 200 | 404 |
 | `GET /v1/dead-letters?subscription=<name>` | dead letter 목록 | 200 | 404 |
-| `POST /v1/dead-letters/{id}/retry` · `POST /v1/dead-letters/retry?subscription=<name>` | 재전송 | 202 | 404 |
+| `POST /v1/dead-letters/{id}/retry` · `POST /v1/dead-letters/retry?subscription=<name>` | 재전송 (백그라운드, [6절](#6-전달-보장)) | 202 `{"queued": n}` | 404 |
 
 ```json
 // PUT /v1/subscriptions/claude-pr-12  — 생략한 필터 필드는 기본값
@@ -348,7 +348,7 @@ impl<P: Poller> Source for Polling<P> { /* 우선순위 큐 (next_due) 스케줄
 - **API 토큰**: 데몬이 첫 기동 시 `/dev/urandom` 32바이트 → hex 64자를 `${XDG_STATE_HOME:-~/.local/state}/hookhub/api-token` 에 0600 으로 만든다 (없을 때만). 경로는 `api.token_file` 로 바꿀 수 있다. 파일이 있는데 0600 이 아니면 데몬 · CLI 모두 거부. 회전 = 파일 삭제 후 재시작. 비교는 상수 시간. CORS 헤더를 내지 않는다.
 - **bind · 포트**: `api.bind = "127.0.0.1"`, `api.port = 8790`. 루프백 (`127.0.0.0/8` · `::1`) 이 아니면 기동 거부. 포트 충돌 시 기동 실패 (조용히 옮기지 않음).
 - **데몬이 꺼져 있을 때**: `sub` · `show` · `dlq` · `status` 는 stderr `hookhub: daemon not reachable at http://127.0.0.1:8790 (is 'hookhub daemon' running?)` + 종료 코드 3, 재시도 없음. `tail` 은 재시도 ([7절](#7-로컬-스트림-형태)).
-- **CLI 종료 코드**: 0 성공 · 2 인자 · 설정 오류 · 3 데몬 연결 불가 · 4 API 4xx (메시지 그대로) · 5 인증 실패 (401).
+- **CLI 종료 코드**: 0 성공 · 1 데몬 오류 (5xx) 나 그 밖의 전송 실패 (`src/client.rs` 의 `Error::Failed`; `tail` 은 이 경우 재시도) · 2 인자 · 설정 오류 · 3 데몬 연결 불가 · 4 API 4xx (메시지 그대로) · 5 인증 실패 (401). `hookhub daemon` 은 기동 실패에 2, 기동 뒤 실행 중 실패에 1 을 쓴다.
 - **CLI-데몬 버전**: 경로 버전 `/v1` 이 호환 경계 (깨지는 변경은 `/v2` 추가). CLI 는 `status.version` 이 자기와 다르면 stderr 경고 한 줄.
 
 **CLI 표면** (`daemon` 과 `secret new` 를 뺀 나머지는 API 의 얇은 래퍼)
@@ -363,7 +363,7 @@ hookhub sub add NAME (--stream | --webhook URL --secret-file PATH)
 hookhub sub ls | sub rm NAME
 hookhub show (ID | SEQ) [--raw] | status | dlq ls [--sub NAME] | dlq retry (ID | --sub NAME)
 hookhub secret new PATH            # whsec_ 비밀을 0600 파일로 생성 (데몬 불필요)
-hookhub tail NAME [--create <sub add 의 필터 옵션>] [--format json|line] [--once]
+hookhub tail NAME [--create [<sub add 의 필터 옵션>] [--ttl DURATION]] [--format json|line] [--once]
 ```
 
 ### 검토한 대안
@@ -387,10 +387,10 @@ hookhub tail NAME [--create <sub add 의 필터 옵션>] [--format json|line] [-
 
 ### 결정
 - **구독별 커서** (`subscriptions.cursor_seq`). 커서를 쓰는 것은 언제나 데몬: webhook 은 워커가 2xx 뒤에, stream 은 API 핸들러가 long-poll 의 `after` 로 (`cursor_seq = max(cursor_seq, after)`).
-- webhook 구독마다 tokio 태스크 하나: `loop { 첫 이벤트 (seq > cursor && filter); POST; 2xx → cursor = seq; 실패 → 재시도 }`. 커밋 후 `Notify` 로 깨운다. API 의 PUT/DELETE 가 워커를 시작 · 교체 · 정지한다.
+- webhook 구독마다 tokio 태스크 하나: `loop { 첫 이벤트 (seq > cursor && filter); POST; 2xx → cursor = seq; 실패 → 재시도 }`. 커밋 후 `Notify` 로 깨운다. 워커 관리는 저장소의 구독 목록 기준 대조다 — 구독이 바뀐 뒤 (PUT · DELETE · TTL 만료) 알림을 받은 매니저가 저장된 구독 목록과 실행 중인 워커를 맞춰 시작 · 교체 · 정지한다. 구독 정의 (싱크 · 필터) 가 바뀌면 진행 중인 POST 도 중단하고 새 워커가 시도 횟수 0 부터 시작한다. 전달 성공은 구독 TTL 을 연장하지 않는다 (`last_used_at` 은 stream 구독의 long-poll 만 갱신).
 - **at-least-once**, 수신자는 `webhook-id` (= 이벤트 `id`) 로 중복 제거.
-- 순서: 한 구독 안에서 seq 순으로 시도, 재시도 소진 이벤트는 dead letter 로 빼고 다음으로 진행.
-- 재시도: 요청 타임아웃 10초, 4xx (408 · 429 제외) 는 즉시 dead letter, 그 밖 (5xx · 연결 실패) 은 1s · 2s · 4s … 상한 5분, 최대 8회, `Retry-After` 존중. 시도 횟수는 메모리 (재시작 시 0).
+- 순서: 한 구독 안에서 seq 순으로 시도, 재시도 소진 이벤트는 dead letter 로 빼고 다음으로 진행. `seq` 순서는 첫 전달에만 해당한다 — `dlq retry` 로 다시 보낸 dead letter 는 그 뒤의 이벤트보다 늦게 도착한다.
+- 재시도: 요청 타임아웃 10초, 4xx (408 · 429 제외) 는 즉시 dead letter, 그 밖 (5xx · 연결 실패) 은 1s · 2s · 4s … 상한 5분, 최대 8회, `Retry-After` 존중. `Retry-After` 는 초 단위만 읽고 (HTTP 날짜 형식은 무시) 상한 5분을 넘지 않는다. 3xx 는 따라가지 않고 재시도 대상이다. 비밀 파일을 읽지 못하거나 형식이 틀린 경우도 재시도 대상이다 (회전 중인 파일을 기다린다). 시도 횟수는 메모리 (재시작 시 0).
 - **서명 — Standard Webhooks** (명세 확인 S11):
   ```text
   content-type: application/json
@@ -401,7 +401,7 @@ hookhub tail NAME [--create <sub add 의 필터 옵션>] [--format json|line] [-
   `key` = 비밀 파일의 `whsec_` 뒤 base64 를 디코드한 바이트. 본문은 [2절](#2-공통-이벤트-스키마) 의 이벤트 JSON (raw 제외).
 - **base64**: 표준 알파벳 + 패딩 인코드 (서명) 와 디코드 (비밀) 를 `src/base64.rs` 에 직접 구현 (약 50줄, RFC 4648 §10 테스트 벡터 + 잘못된 문자 · 길이 거부). `hookhub secret new` 는 `/dev/urandom` 32바이트를 인코드해 `whsec_…` 0600 파일을 만든다.
 - 느린 구독자 격리: 구독마다 독립 태스크.
-- dead letter: `dead_letters` 테이블, API `/v1/dead-letters…` → CLI `dlq`. 재전송 = 행 삭제 후 즉시 1회, 실패 시 다시 기록.
+- dead letter: `dead_letters` 테이블, API `/v1/dead-letters…` → CLI `dlq`. 재전송은 백그라운드로 한 번에 한 요청씩 시도한다 — 성공하면 행을 삭제하고, 실패하면 그 행을 제자리 갱신한다 (id 유지, `attempts` +1, `last_error` · `failed_at` 갱신). 재전송 중에 구독 정의가 바뀌었거나 행이 바뀌었으면 (삭제되거나 같은 id 를 다른 행이 차지) 아무것도 쓰지 않는다 (성공했어도 행은 그대로). API 는 202 `{"queued": n}` 을 돌려준다. 재전송 큐 길이에는 상한이 없다.
 - **필터에 걸러진 이벤트는 ack 없이 지나간다**: webhook 워커와 long-poll 핸들러는 스캔하다가 필터에 맞지 않는 이벤트를 만나면 `cursor_seq` 를 그 seq 까지 전진시킨다 (전달할 것이 없으므로 유실이 아니다). 맞는 이벤트 앞에서 멈추고, 그 이벤트는 2xx · ack 뒤에만 넘어간다. 그래서 맞는 이벤트가 오지 않는 구독도 아래의 보존 삭제를 막지 않는다.
 - 보존: events · dead_letters · seen 30일, 시간당 1회 삭제. 어떤 구독의 `cursor_seq` 보다 큰 이벤트는 지우지 않는다. dead letter 가 가리키는 이벤트도 그 dead letter 가 남아 있는 동안 지우지 않는다 (재전송에 본문이 필요하다). 성공 이력은 로그만.
 
@@ -433,7 +433,7 @@ tail 루프:
 - **무유실 (at-least-once)**: 커서는 "다음 요청을 보냈다 = 직전 배치를 출력 · flush 했다" 일 때만 전진. Monitor 가 만료로 tail 을 죽이면 마지막 배치는 ack 되지 않아 재무장한 tail 이 다시 받는다 (중복 ≤ 한 배치). 재무장 공백의 이벤트는 DB 에 남는다.
 - 한 구독에 tail 둘은 막지 않는다 (둘 다 받고 커서는 큰 쪽) — 문서에 "구독 하나에 tail 하나".
 - TTL: 요청마다 `last_used_at` 갱신, `wait` 25초 < TTL. 데몬이 1분마다 `last_used_at + ttl_secs < now` 인 구독을 지운다 (감시 집합 재계산).
-- **데몬 장애 시**: 연결 실패면 1s → 2s … 상한 15초로 재시도. 연속 실패가 60초를 넘으면 stdout 에 상태 줄 한 번 (`line`: `hookhub-status daemon-unreachable since=<시각> url=http://127.0.0.1:8790`, `json`: `{"status":"daemon_unreachable","since":"…"}` — `seq` 없는 객체로 이벤트와 구분), 복구되면 `daemon-reachable` 한 줄. 401 (종료 5) · 404 (`--create` 면 다시 PUT, 아니면 종료 4) · 409 (종료 4) 는 즉시 끝낸다 (stderr 메시지).
+- **데몬 장애 시**: 연결 실패면 1s → 2s … 상한 15초로 재시도. 연속 실패가 60초를 넘으면 stdout 에 상태 줄 한 번 (`line`: `hookhub-status daemon-unreachable since=<시각> url=http://127.0.0.1:8790`, `json`: `{"status":"daemon_unreachable","since":"…","url":"http://127.0.0.1:8790"}` — `seq` 없는 객체로 이벤트와 구분), 복구되면 `daemon-reachable` 한 줄. 401 (종료 5) · 404 (`--create` 면 다시 PUT, 아니면 종료 4) · 409 (종료 4) 는 즉시 끝낸다 (stderr 메시지).
 - 줄 형식: 기본 `--format json` ([2절](#2-공통-이벤트-스키마) 의 이벤트 JSON 한 줄). Monitor 에는 `--format line`:
   ```text
   #1042 github.pull_request_review.submitted EinSofINTEREST/hookhub#12 alice(MEMBER) CHANGES_REQUESTED: <body 첫 120자, 개행은 공백>
@@ -583,8 +583,14 @@ days = 30
 - 비밀 비노출: GitHub 토큰 · API 토큰 · webhook 비밀은 `Secret(String)` (`Debug`/`Display` = `"***"`). 요청 · 응답 헤더를 로그에 찍지 않는다 (API 는 경로 · 상태만 로그). webhook URL 은 `scheme://host` 만 로그.
 - 단일 인스턴스: 상태 디렉토리 `daemon.lock` 에 `std::fs::File::try_lock`.
 
+### 결정 — 데몬 기동 · 종료
+- **기동 순서** (`src/cli/daemon.rs`): 설정 로드 → 잠금 (`daemon.lock`) → GitHub 토큰 해석 (`token_command` 는 두 번째 데몬이 잠금에서 막힌 뒤에야 실행된다) → 저장소 열기 → `GET /user` 로 로그인을 `meta.github_login` 에 저장 (실패하면 이전 기동에서 저장한 로그인이 있을 때 경고 후 그 값으로 계속, 없으면 기동 실패) → API 토큰 (없으면 생성) → bind → 소스 · 전달 · 정리 (TTL 1분 · 보존 1시간 주기) 태스크 기동. 기동 실패는 종료 코드 2.
+- **종료** (SIGTERM · SIGINT): 대기 중인 long-poll 은 종료 신호에 즉시 빈 200 으로 답한다. 진행 중인 GitHub 폴링과 webhook POST 는 마친다 (POST 는 요청 타임아웃 10초 안). 그 밖의 열린 API 요청은 최대 10초 기다린다. 그 뒤에도 남은 API 연결은 프로세스가 끝날 때 닫힌다.
+- `github.token_command` 의 stderr 는 데몬 로그로 간다 (stdout 첫 줄이 토큰).
+- 태스크 (API · 소스 · 전달 · 정리) 하나가 끝나면 데몬이 나머지를 멈추고 오류로 종료한다 (종료 코드 1).
+
 ### 결정 — 상주: systemd user 서비스 + linger (설치는 사용자가 한다)
-`hookhub daemon` 은 포그라운드 실행 (로그 stderr → journald, SIGTERM/SIGINT 에 진행 중 커밋과 HTTP 응답을 마치고 종료 — axum graceful shutdown). hookhub 는 unit 을 설치하지 않는다. 문서 (`README.md` · `docs/design.md`) 에 싣는 절차:
+`hookhub daemon` 은 포그라운드 실행 (로그 stderr → journald, SIGTERM/SIGINT 에 위 순서로 종료 — axum graceful shutdown). hookhub 는 unit 을 설치하지 않는다. 문서 (`README.md` · `docs/design.md`) 에 싣는 절차:
 ```ini
 # ~/.config/systemd/user/hookhub.service
 [Unit]
@@ -639,18 +645,24 @@ src/
   event.rs                Event/NewEvent · kind 상수 · id 계산 · Filter (glob · @me · association 순위 · 봇)
   store/mod.rs            open · migrate · commit(Batch) · 구독 · 감시 집합 · 커서 · forget · dead letter · 보존 · TTL
   store/migrations/0001_init.sql
-  source/mod.rs           Source · Poller · Polling (적응형 스케줄러) · SourceCtx · Batch
+  source/mod.rs           Source · Poller · Polling · SourceCtx · Batch
+  source/schedule.rs      적응형 주기 계산 (순수 함수)
   source/github/client.rs reqwest + ETag + rate limit 단계 + 백오프
-  source/github/poll.rs   저장소 대상 · PR 대상 diff → NewEvent, checks_completed 판정 (순수 함수 위주)
-  delivery/webhook.rs     구독별 워커 · Standard Webhooks 서명 · 재시도 · dead letter · 워커 레지스트리
+  source/github/poll.rs   저장소 대상 diff → NewEvent (순수 함수 위주)
+  source/github/pr.rs     PR 대상 (리뷰 · check run) diff, checks_completed 판정
+  source/github/mod.rs
+  delivery/mod.rs
+  delivery/webhook.rs     구독별 워커 · Standard Webhooks 서명 · 재시도 · dead letter · 워커 매니저
   api/mod.rs              axum Router · Bearer 인증 · ApiError → JSON
-  api/{status,subscriptions,events,dead_letters}.rs
+  api/{status,subscriptions,events,dead_letters,token}.rs   token = API 토큰 생성 · 로드
   client.rs               CLI 용 API 클라이언트 (설정 [api] · env · 종료 코드 매핑 · 버전 경고)
   cli/{daemon,sub,tail,show,dlq,status,secret}.rs   daemon 외에는 client.rs 만 사용
 tests/
   common/fake_github.rs   axum 가짜 GitHub
   common/fake_receiver.rs axum 가짜 webhook 수신자
   common/mod.rs           임시 DB · 데몬 구성요소 기동 헬퍼
+  api.rs · cli.rs · daemon.rs · delivery.rs · check_config.rs · github_{client,poll,pr}.rs   통합 테스트
+  smoke.rs                #[ignore] 실호출 스모크 (수동)
 ```
 - 컨벤션 검사 워크플로 (`ci-convention.yml`) 와 PR 템플릿은 이 구현과 별도 작업으로 저장소에 이미 들어온다 (Aaestro 의 구성을 기준으로 한 것). Rust 품질 검사 (`ci.yml`) · `Makefile` · `rust-toolchain.toml` 은 AgentWiki 의 Cargo 설정 · Makefile · CI 구성을 따라 [구현 순서](#구현-순서) 의 U1 이 넣는다.
 - 모듈 경계: `cli` (daemon 제외) → `client` → HTTP → `api` → `store` · `delivery`. `cli/daemon.rs` 만 조립한다. `pub(crate)` 로 지킨다.
@@ -671,7 +683,7 @@ tests/
 | tracing + tracing-subscriber | `env-filter` | 데몬 로그 |
 | anyhow | | 애플리케이션 오류 (API 오류는 `ApiError` enum + `IntoResponse`) |
 
-dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqwest — 본 의존성 재사용).
+dev-dependencies 는 `tokio` 의 `test-util` 기능 하나뿐이다 (가짜 서버는 axum · tokio, 클라이언트는 reqwest — 본 의존성 재사용).
 넣지 않는 것: wiremock, octocrab, sqlx, chrono/time, uuid/ulid, async-trait, globset, tokio-util, tower, tempfile, rand/getrandom, base64, futures-util/tokio-stream.
 
 **테스트 전략** (`cargo nextest run`, 커버리지 라인 70% 게이트)
@@ -707,6 +719,13 @@ dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqw
 - 전달 성공 이력 테이블, 이벤트 backfill · 구독 시작 시 과거 이벤트 (`--backlog`).
 - systemd unit · linger 자동 설치 (문서 절차만), 패키징 · 릴리스 자동화, Windows 지원.
 
+**알려진 한계** (구현 후 확인된 것, v1 에서 고치지 않는다)
+- webhook 의 dead letter 기록과 구독 커서 전진이 한 트랜잭션이 아니다. 그 사이에 데몬이 죽으면 같은 이벤트를 한 번 더 전달하고 dead letter 가 한 행 더 생긴다 (중복이며 유실은 없다).
+- dead letter 재전송 큐 길이에 상한이 없다.
+- 종료 상한 (열린 API 요청 10초) 뒤에도 남은 API 연결은 프로세스가 끝날 때 닫힌다.
+- 데몬이 노출하지 않는 것: 대상별 폴링 주기 · 마지막 폴링 · 마지막 오류 · rate limit 잔량은 `status` 에 없다 (폴링 문제는 데몬 로그에 남는다). 이는 v1 에서 하지 않는 것이다.
+- 실제 SIGTERM 경로의 자동 테스트가 없다 (종료 신호를 주입하는 테스트만 있다).
+
 ---
 
 ## 문서 배치
@@ -715,7 +734,7 @@ dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqw
 ---
 
 ## 구현 전에 확인할 것
-설계가 기대는 전제를 구현 전에 실호출 · 명세 확인으로 점검한 표다. "확인됨" 은 2026-12-02 에 실호출로 확인한 항목이고, "미확인" 은 해당 구현 단위 착수 전에 확인하며 안 될 때의 대안을 함께 적었다.
+설계가 기대는 전제를 구현 전에 실호출 · 명세 확인으로 점검한 표다. "확인됨" 은 2026-12-02 에 실호출로 확인한 항목이고, "미확인" 은 실호출 스모크 등으로 확인하며 안 될 때의 대안을 함께 적었다.
 | ID | 확인할 것 | 결과 / 상태 | 설계 반영 · 안 될 때 |
 |---|---|---|---|
 | S1 | 리뷰 제출이 PR `updated_at` 을 갱신하는가 | 표본 1건에서 갱신 관찰 (리뷰 08:55:55Z → PR 08:56:02Z) — **단정 불가** | v1 은 의존 안 함 (PR 대상이 리뷰를 직접 조회). 확인되면 조용한 PR 의 리뷰 조회를 생략하는 최적화 근거 |
@@ -727,8 +746,8 @@ dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqw
 | S7 | Monitor 만료 시 종료 방식과 직전 출력 전달 | **미확인** | 결과와 무관 (ack 가 다음 요청이라 최악은 한 배치 중복) |
 | S8 | runs 같은 날 ETag | 확인됨 (2026-12-02, 실호출): 304 | [1절](#1-폴링-전략) |
 | S9 | axum 기능 이름 | 기본 기능 사용으로 해소 (AgentWiki 선례) | — |
-| S10 | **fine-grained PAT 로 `commits/{sha}/check-runs` 를 읽을 수 있는가** (권한표에 check runs 엔드포인트 없음). 함께: Issues 권한으로 `issues/comments` (PR 코멘트 포함), `GET /user` | **미확인** — U5b 착수 전 실호출 | 안 되면: `check_run.completed` 를 v1 에서 빼고, `checks_completed` 를 **Actions 기준** 으로 만든다 — `GET /repos/{o}/{r}/actions/runs?head_sha={sha}` (Actions 권한) 의 run 이 ≥1 개이고 전부 `completed` 이며 2회 연속 성립. 필요하면 run 별 `GET …/actions/runs/{id}/jobs` 로 job 집계 (`data.counts`). 한계: Actions 밖 앱 (외부 CI · 리뷰 봇) 의 check 는 보이지 않는다. dedup_key 는 `…@{sha}:{max(run_id*1000+run_attempt)}` 꼴로 재실행을 구분 |
-| S11 | Standard Webhooks 명세 (standardwebhooks.com): 헤더 이름 · 서명 입력 `{id}.{timestamp}.{body}` · `v1,` 접두사 · `whsec_` 비밀 · 키 길이 권장 · 여러 서명 공백 구분 · 명세의 테스트 벡터 | **미확인** (요지만 알고 있음) — U8 착수 전 명세 원문 확인 | 명세 벡터를 단위 테스트로 고정. 어긋나면 서명 함수 하나만 수정 |
+| S10 | **fine-grained PAT 로 `commits/{sha}/check-runs` 를 읽을 수 있는가** (권한표에 check runs 엔드포인트 없음). 함께: Issues 권한으로 `issues/comments` (PR 코멘트 포함), `GET /user` | **미확인** — 스모크 (`tests/smoke.rs`) 에서 확인 | 안 되면: `check_run.completed` 를 v1 에서 빼고, `checks_completed` 를 **Actions 기준** 으로 만든다 — `GET /repos/{o}/{r}/actions/runs?head_sha={sha}` (Actions 권한) 의 run 이 ≥1 개이고 전부 `completed` 이며 2회 연속 성립. 필요하면 run 별 `GET …/actions/runs/{id}/jobs` 로 job 집계 (`data.counts`). 한계: Actions 밖 앱 (외부 CI · 리뷰 봇) 의 check 는 보이지 않는다. dedup_key 는 `…@{sha}:{max(run_id*1000+run_attempt)}` 꼴로 재실행을 구분 |
+| S11 | Standard Webhooks 명세 (standardwebhooks.com): 헤더 이름 · 서명 입력 `{id}.{timestamp}.{body}` · `v1,` 접두사 · `whsec_` 비밀 · 키 길이 권장 · 여러 서명 공백 구분 · 명세의 테스트 벡터 | **확인됨 (2026-12-02)** — 명세 원문과 참조 구현 (`standardwebhooks` 1.0.1) 에서 헤더 이름 · 서명 입력 · `v1,` 접두사 · `whsec_` 비밀 (뒤의 표준 base64 를 디코드한 바이트가 키, 권장 24~64 바이트) · 여러 서명의 공백 구분을 확인했다 | 참조 구현의 테스트 벡터를 단위 테스트로 고정. 수신자 허용 오차 300초는 명세가 아니라 참조 구현의 값 |
 | S12 | `needs:` 로 기다리는 job · 지연 시작 워크플로가 시작 전에 check run 으로 (queued) 보이는가 | **미확인** | 안 보이면 `checks_completed` 가 이를 수 있다 — 2회 연속 성립으로 완화. 부족하면 연속 성립 간격을 30초로 늘리거나 `actions/runs?head_sha=` 의 미완료 run 을 추가 조건으로 — **workflow run 완료 조건을 더해 완화한다** (2절 `checks_completed` 정의 2번. 두 번의 폴링 모두에서 아직 보이지 않는 워크플로는 막지 못한다) |
 | S13 | fine-grained PAT 의 저장소 선택 밖 저장소 요청이 404 인가 403 인가 | **미확인** | 둘 다 "token cannot read" 로 같은 처리 — 코드에서 두 상태를 같은 분기로 |
 
@@ -763,7 +782,7 @@ dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqw
 | 23 | CLI 는 같은 config 의 `[api]` + env 우선 | 설계 (AI 제안) |
 | 24 | `/v1` 경로 버전 + 버전 불일치 경고 | 설계 (AI 제안) |
 | 25 | 한 구독에 tail 둘은 막지 않고 문서 안내 | 설계 (AI 제안) |
-| 26 | CLI 종료 코드 0 · 2 · 3 · 4 · 5 | 설계 (AI 제안) |
+| 26 | CLI 종료 코드 0 · 2 · 3 · 4 · 5 (구현 중 1 = 데몬 5xx · 전송 실패 · 데몬의 기동 뒤 실패를 더함) | 설계 (AI 제안) |
 | 27 | 감시 범위 = 설정 저장소 ∪ 구독이 가리키는 저장소 (구독이 사라지면 빠짐) | 저장소 소유자 |
 | 28 | GitHub 토큰 = hookhub 전용 읽기 전용 fine-grained PAT | 저장소 소유자 |
 | 29 | 외부 작성자 기본 차단 (`min_association = COLLABORATOR` + 허용 봇), 구독별 해제 가능 | 저장소 소유자 |
@@ -793,7 +812,7 @@ dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqw
 ---
 
 ## 구현 순서
-PR 하나 = 한 단위. 완료 조건은 지금은 통과하지 못하는 문장으로 적었다. 전체 진행은 #3 (hookhub v1 구현) 이 추적한다.
+PR 하나 = 한 단위. 완료 조건은 지금은 통과하지 못하는 문장으로 적었다. 전체 진행은 #3 (hookhub v1 구현) 이 추적한다. 현재 모든 단위가 구현되었다 (이슈 #4 ~ #13; #13 = U9 는 진행 중).
 | # | 이슈 | 단위 | 내용 | 완료 조건 (지금 통과하지 못하는 문장) | 의존 |
 |---|---|---|---|---|---|
 | U1 | #4 | 골격 · 설정 | AgentWiki 선례대로 `Cargo.toml` (edition 2024 · lints) · `rust-toolchain.toml` · `Makefile` · Rust 품질 검사 CI (`ci.yml` fmt/lint/coverage; `ci-convention.yml` 과 PR 템플릿은 별도 작업으로 이미 있음), clap 하위 명령 틀, `config.rs` (모르는 키 · 범위 · 루프백 bind · 0600 · token_file/token_command 배타), README 갱신 | `make check` 가 통과하고, `hookhub daemon --check-config` 가 모르는 키 · 0644 토큰 파일 · `api.bind = "0.0.0.0"` 에 각각 종료 코드 2 로 끝난다 | — |
@@ -801,11 +820,11 @@ PR 하나 = 한 단위. 완료 조건은 지금은 통과하지 못하는 문장
 | U3 | #7 | API 서버 | axum Router, Bearer 인증 · API 토큰 생성, 오류 형식, `status` · 구독 CRUD (기본값 채움 · warnings · `repo_limit`) · `events/{id\|seq}` · long-poll | `127.0.0.1:0` 서버가 토큰 없는 요청에 401 JSON, 다른 정의 PUT 에 409, `max_repos` 초과에 409 `repo_limit` 를 주고, ack 없이 반복한 long-poll 이 같은 이벤트를 다시 준다 | U2 |
 | U4 | #6 | GitHub 클라이언트 + 가짜 GitHub | reqwest, ETag (커서에서 주입), rate limit 단계 · 대기 계산, 403/429, 404/403 "읽을 수 없음" 처리, `GET /user`; `tests/common/fake_github.rs` | 가짜 GitHub 에 대한 두 번째 요청이 `If-None-Match` 를 싣고 304 를 "변화 없음" 으로, 잔량 15% 헤더를 "max 주기 고정" 으로 돌려준다 | U1 (**U2 · U3 와 병렬** — `source/github/client.rs` · `tests/common` 만) |
 | U5a | #8 | 스케줄러 · 저장소 대상 | `Polling` 적응형 스케줄러, 감시 집합 변화 (baseline · forget), 코멘트 · 인라인 코멘트 · PR 상태 (merged 합성) · workflow runs | 가짜 GitHub 시나리오에서 baseline 0건 → 304 시 주기 증가 → 새 코멘트 1건 · 주기 min → 경계 재수신 0건 → edited 1건 → 머지 시 merged 1건 · closed 0건 → 구독 삭제 시 그 저장소 요청이 멈춘다 | U2, U4 |
-| U5b | #10 | PR 대상 | 열린 PR 리뷰, check runs, `checks_completed` 합성, 진행 중 CI 고정 · 구독 상한 30초. **착수 전 S10 · S12 확인 (실호출로 확인)** | check run 3개 중 2개 완료 시 checks_completed 0건, 3개 완료가 두 번 연속이면 1건, 재실행 완료 시 1건 더 나온다 (S10 실패 시 같은 문장을 Actions run 기준으로) | U5a |
+| U5b | #10 | PR 대상 | 열린 PR 리뷰, check runs, `checks_completed` 합성, 진행 중 CI 고정 · 구독 상한 30초. **S10 은 스모크 (`tests/smoke.rs`) 에서 확인, S12 는 미확인인 채 workflow run 완료 조건으로 완화** | check run 3개 중 2개 완료 시 checks_completed 0건, 3개 완료가 두 번 연속이면 1건, 재실행 완료 시 1건 더 나온다 (S10 실패 시 같은 문장을 Actions run 기준으로) | U5a |
 | U6 | #9 | CLI 클라이언트 · tail | `client.rs`, `sub` (기본값 해제 옵션) · `show` · `status` · `secret new`, `tail` (long-poll · ack · json/line · `--create` · `--once` · 재연결 · 상태 줄) | 데몬이 없을 때 `hookhub sub ls` 가 종료 코드 3, 테스트 서버를 내렸다 올려도 `tail` 이 종료하지 않고 다음 이벤트를 출력한다 | U3 (**U4 → U5a → U5b 와 병렬** — `client.rs` · `cli/` 만) |
 | U7 | #11 | 데몬 조립 · 상주 문서 | `daemon`: 단일 인스턴스 락, `GET /user` → meta, 소스 · API · 정리 태스크 조립, graceful shutdown; README 에 systemd unit · linger 절차 | 실행 중 두 번째 `hookhub daemon` 이 락 오류로 끝나고, SIGTERM 에 열린 long-poll 이 응답을 받은 뒤 종료하며, TTL 지난 구독이 삭제되고 그 저장소 폴링이 멈춘다 | U5b, U6 |
 | U8 | #12 | webhook 전달 | 구독별 워커 · 레지스트리, Standard Webhooks 서명, 재시도 · `Retry-After`, dead letter, `/v1/dead-letters` API, `dlq` CLI; `tests/common/fake_receiver.rs`. **착수 전 S11 명세 확인** | 가짜 수신자가 500 두 번 뒤 200 이면 3번째 시도로 전달되고 세 요청의 `webhook-id` 가 같으며 서명이 재계산과 일치한다; 계속 500 이면 dead letter 1행 + 다음 이벤트 전달 | U7 |
 | U9 | #13 | 스모크 · 문서 마감 | `#[ignore]` 실호출 스모크, README 빠른 시작 · Monitor 예, `docs/design.md` 최신화, 커버리지 70% 확인 | 스모크가 실제 저장소 1개에서 304 + `used` 불변과 check-runs 읽기 결과를 보이고 그 원문이 PR 에 있으며, `make coverage` 가 통과한다 | U8 |
 
 - 병렬 가능 쌍: **U4 ∥ (U2 → U3)**, **U6 ∥ (U5a → U5b)** — 파일이 겹치지 않는다. 나머지는 직렬.
-- 확인 순서: S10 · S12 는 U5b 전, S11 은 U8 전 (실호출 · 명세 확인). S13 은 U9 의 실호출 스모크에서.
+- 확인 순서: S11 은 U8 전에 명세 원문 · 참조 구현으로 확인했다 (확인됨). S10 · S13 은 U9 의 실호출 스모크 (`tests/smoke.rs`) 에서 확인한다 (S13 은 선택 입력). S12 는 스모크가 보지 않아 미확인으로 남고 workflow run 완료 조건으로 완화했다.
