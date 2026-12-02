@@ -651,7 +651,9 @@ async fn page_cap_is_reported_as_truncated() {
     assert_eq!(e.cursor("repo:o/r:issue_comments").unwrap()["hw"], T2);
 }
 
-const T0: &str = "2026-12-02T00:00:00Z";
+/// Older than the seen-retention cutoff (the clock minus 30 days = 2026-11-02T00:00:00Z), so a
+/// missing seen row of an item created then may have been purged.
+const T0: &str = "2026-10-01T00:00:00Z";
 const RUNS_PATH: &str = "/repos/o/r/actions/runs";
 
 #[tokio::test]
@@ -783,4 +785,204 @@ async fn expired_snapshot_of_merged_pull_makes_no_merged_event() {
     e.fake.set_pulls("o/r", json!([touched]));
     e.poll("o/r").await;
     assert!(e.events().is_empty(), "{:?}", kinds(&e.events()));
+}
+
+#[tokio::test]
+async fn late_listed_new_comment_within_retention_is_created() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    let c1 = comment(1, Some(3), T1, "bob", "MEMBER", "one");
+    e.fake.set_comments("o/r", json!([c1]));
+    e.poll("o/r").await;
+    assert_eq!(e.cursor("repo:o/r:issue_comments").unwrap()["baseline"], T1);
+    let c3 = comment(3, Some(3), T3, "bob", "MEMBER", "three");
+    e.fake.set_comments("o/r", json!([c1, c3]));
+    e.poll("o/r").await;
+    // Created after the baseline (T1) but before the last high-water mark (T3), listed only now.
+    // A real `since=T3` request only returns it if it was updated at or after T3.
+    let mut late = comment(2, Some(3), T4, "carol", "MEMBER", "late");
+    late["created_at"] = json!(T2);
+    e.fake.set_comments("o/r", json!([c3, late]));
+    e.poll("o/r").await;
+    let ev = e.events();
+    assert_eq!(kinds(&ev), [event::ISSUE_COMMENT_CREATED; 2]);
+    assert_eq!(ev[1].data["comment_id"], 2);
+}
+
+#[tokio::test]
+async fn late_listed_new_pull_within_retention_is_opened() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    let p1 = pull_created(1, "open", T1, None, T1);
+    e.fake.set_pulls("o/r", json!([p1]));
+    e.poll("o/r").await;
+    assert_eq!(e.cursor("repo:o/r:pulls").unwrap()["baseline"], T1);
+    let p3 = pull_created(3, "open", T3, None, T3);
+    e.fake.set_pulls("o/r", json!([p3, p1]));
+    e.poll("o/r").await;
+    // Created after the baseline (T1) but before the last high-water mark (T3), first listed now.
+    e.fake.set_pulls(
+        "o/r",
+        json!([pull_created(2, "open", T4, None, T2), p3, p1]),
+    );
+    e.poll("o/r").await;
+    let ev = e.events();
+    assert_eq!(kinds(&ev), [event::PULL_REQUEST_OPENED; 2]);
+    assert_eq!(ev[1].resource, "github/o/r/pr/2");
+    assert!(
+        e.store
+            .seen("github", "repo:o/r:fresh:2:")
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Within the retention period but before the baseline mark.
+const PRE_BASELINE: &str = "2026-12-01T00:00:00Z";
+
+#[tokio::test]
+async fn comment_from_before_the_baseline_is_edited_not_created() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    // The baseline only lists the newest comment; c0 already existed and got no seen row.
+    let c1 = comment(1, Some(3), T1, "bob", "MEMBER", "one");
+    e.fake.set_comments("o/r", json!([c1]));
+    e.poll("o/r").await;
+    let mut c0 = comment(9, Some(3), T2, "dave", "MEMBER", "edited");
+    c0["created_at"] = json!(PRE_BASELINE);
+    e.fake.set_comments("o/r", json!([c1, c0]));
+    e.poll("o/r").await;
+    assert_eq!(kinds(&e.events()), [event::ISSUE_COMMENT_EDITED]);
+}
+
+#[tokio::test]
+async fn pull_unread_at_the_baseline_is_not_opened() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    e.fake
+        .set_pulls("o/r", json!([pull_created(1, "open", T2, None, T2)]));
+    e.poll("o/r").await;
+    // PR 9 existed at the baseline but was not read then (e.g. past the page cap).
+    e.fake.set_pulls(
+        "o/r",
+        json!([
+            pull_created(9, "open", T3, None, PRE_BASELINE),
+            pull_created(1, "open", T2, None, T2)
+        ]),
+    );
+    e.poll("o/r").await;
+    let ev = e.events();
+    assert!(
+        !kinds(&ev).contains(&event::PULL_REQUEST_OPENED),
+        "{:?}",
+        kinds(&ev)
+    );
+    assert!(
+        e.store
+            .seen("github", "repo:o/r:fresh:9:")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn empty_baseline_marks_the_poll_time() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    e.poll("o/r").await;
+    let now = "2026-12-02T00:00:00Z";
+    assert_eq!(
+        e.cursor("repo:o/r:issue_comments").unwrap()["baseline"],
+        now
+    );
+    assert_eq!(e.cursor("repo:o/r:pulls").unwrap()["baseline"], now);
+    e.fake.set_comments(
+        "o/r",
+        json!([comment(1, Some(4), T1, "bob", "MEMBER", "hi")]),
+    );
+    e.fake
+        .set_pulls("o/r", json!([pull_created(4, "open", T1, None, T1)]));
+    e.poll("o/r").await;
+    assert_eq!(
+        kinds(&e.events()),
+        [event::ISSUE_COMMENT_CREATED, event::PULL_REQUEST_OPENED]
+    );
+    // The mark is carried over unchanged.
+    assert_eq!(e.cursor("repo:o/r:pulls").unwrap()["baseline"], now);
+}
+
+#[tokio::test]
+async fn cursor_without_a_baseline_mark_falls_back_to_the_high_water_mark() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    let c1 = comment(1, Some(3), T2, "bob", "MEMBER", "one");
+    e.fake.set_comments("o/r", json!([c1]));
+    e.poll("o/r").await;
+    // A cursor written before the mark existed.
+    let mut cursor = e.cursor("repo:o/r:issue_comments").unwrap();
+    cursor.as_object_mut().unwrap().remove("baseline");
+    let mut batch = hookhub::source::Batch::default();
+    batch
+        .cursors
+        .push(("repo:o/r:issue_comments".into(), cursor));
+    e.ctx.commit(batch).await.unwrap();
+    // Within retention, yet only `created_at < hw` decides: an existing item, so `edited`. It is
+    // updated after `since=T2`, as the real filter requires.
+    let mut late = comment(2, Some(3), T3, "carol", "MEMBER", "late");
+    late["created_at"] = json!(T1);
+    e.fake.set_comments("o/r", json!([c1, late]));
+    e.poll("o/r").await;
+    assert_eq!(kinds(&e.events()), [event::ISSUE_COMMENT_EDITED]);
+}
+
+#[tokio::test]
+async fn new_comment_after_a_quiet_month_is_created() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    let mut c1 = comment(1, Some(3), T0, "bob", "MEMBER", "old");
+    c1["created_at"] = json!(T0);
+    e.fake.set_comments("o/r", json!([c1]));
+    e.poll("o/r").await;
+    // Older than the retention cutoff but newer than the last high-water mark (T0): never handled.
+    let mut c2 = comment(2, Some(3), "2026-10-15T00:00:00Z", "carol", "MEMBER", "new");
+    c2["created_at"] = json!("2026-10-15T00:00:00Z");
+    e.fake.set_comments("o/r", json!([c1, c2]));
+    e.poll("o/r").await;
+    assert_eq!(kinds(&e.events()), [event::ISSUE_COMMENT_CREATED]);
+}
+
+#[tokio::test]
+async fn item_in_the_same_second_as_an_empty_baseline_is_new() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    e.poll("o/r").await;
+    let now = "2026-12-02T00:00:00Z";
+    let pulls = e.cursor("repo:o/r:pulls").unwrap();
+    assert_eq!(
+        (&pulls["baseline"], &pulls["baseline_empty"]),
+        (&json!(now), &json!(true))
+    );
+    let mut c = comment(1, Some(4), now, "bob", "MEMBER", "hi");
+    c["created_at"] = json!(now);
+    e.fake.set_comments("o/r", json!([c]));
+    e.fake
+        .set_pulls("o/r", json!([pull_created(4, "open", now, None, now)]));
+    e.poll("o/r").await;
+    assert_eq!(
+        kinds(&e.events()),
+        [event::ISSUE_COMMENT_CREATED, event::PULL_REQUEST_OPENED]
+    );
+    assert!(
+        e.store
+            .seen("github", "repo:o/r:fresh:4:")
+            .unwrap()
+            .is_some()
+    );
+    // A baseline from an item's own time keeps that item: see `comment_from_before_the_baseline_…`.
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    e.fake
+        .set_pulls("o/r", json!([pull_created(1, "open", T1, None, T1)]));
+    e.poll("o/r").await;
+    assert_eq!(e.cursor("repo:o/r:pulls").unwrap()["baseline_empty"], false);
 }
