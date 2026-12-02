@@ -107,7 +107,7 @@ fn comment(id: u64, pr: Option<u64>, updated: &str, login: &str, assoc: &str, bo
         None => format!("https://github.com/o/r/issues/1#issuecomment-{id}"),
     };
     json!({
-        "id": id, "updated_at": updated, "html_url": html_url, "body": body,
+        "id": id, "updated_at": updated, "created_at": updated, "html_url": html_url, "body": body,
         "user": { "login": login, "type": "User" }, "author_association": assoc,
     })
 }
@@ -122,7 +122,7 @@ fn pull(
 ) -> Value {
     json!({
         "number": n, "state": state, "title": "TITLE", "body": "BODY",
-        "updated_at": updated, "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": updated, "created_at": updated,
         "merged_at": merged, "closed_at": closed, "draft": false,
         "html_url": format!("https://github.com/o/r/pull/{n}"),
         "head": { "sha": sha, "ref": "feat" }, "base": { "ref": "main" },
@@ -406,7 +406,7 @@ async fn review_comments_become_events() {
     e.empty_repo("o/r");
     e.poll("o/r").await;
     let rc = json!({
-        "id": 9, "updated_at": T1, "html_url": "https://github.com/o/r/pull/4#discussion_r9",
+        "id": 9, "updated_at": T1, "created_at": T1, "html_url": "https://github.com/o/r/pull/4#discussion_r9",
         "user": { "login": "bob", "type": "User" }, "author_association": "MEMBER",
         "body": "nit", "path": "src/lib.rs", "line": 3,
     });
@@ -649,4 +649,138 @@ async fn page_cap_is_reported_as_truncated() {
         "items within the cap are processed"
     );
     assert_eq!(e.cursor("repo:o/r:issue_comments").unwrap()["hw"], T2);
+}
+
+const T0: &str = "2026-12-02T00:00:00Z";
+const RUNS_PATH: &str = "/repos/o/r/actions/runs";
+
+#[tokio::test]
+async fn every_runs_page_is_conditional() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    let page2 =
+        format!("{RUNS_PATH}?status=completed&created=%3E%3D2026-11-30&per_page=100&page=2");
+    let next = format!("<{}{page2}>; rel=\"next\"", e.fake.base_url());
+    let p1 = runs(vec![run(1, 1, T1, "a", &[])]);
+    // Page 1 is served for any other query, including `page=1`.
+    route_page(&e.fake, RUNS_PATH, p1, Some(&next));
+    route_page(&e.fake, &page2, runs(vec![run(2, 1, T1, "b", &[])]), None);
+    e.poll("o/r").await;
+    assert!(e.events().is_empty());
+
+    let before = e.fake.requests().len();
+    assert_eq!(e.poll("o/r").await.status, PollStatus::Unchanged);
+    let reqs: Vec<_> = e.fake.requests()[before..]
+        .iter()
+        .filter(|r| r.path == RUNS_PATH)
+        .cloned()
+        .collect();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(reqs.iter().all(|r| r.headers.contains_key("if-none-match")));
+    assert!(reqs[1].query.as_deref().unwrap().ends_with("&page=2"));
+
+    // A re-run on page 2 only: page 1 stays 304.
+    route_page(&e.fake, &page2, runs(vec![run(2, 2, T2, "b", &[])]), None);
+    assert_eq!(e.poll("o/r").await.status, PollStatus::Changed);
+    let ev = e.events();
+    assert_eq!(kinds(&ev), [event::WORKFLOW_RUN_COMPLETED]);
+    assert_eq!(ev[0].data["run_attempt"], 2);
+}
+
+fn pull_created(n: u64, state: &str, updated: &str, closed: Option<&str>, created: &str) -> Value {
+    let mut p = pull(n, state, updated, None, closed, "sha");
+    p["created_at"] = json!(created);
+    p
+}
+
+#[tokio::test]
+async fn expired_pull_snapshot_is_not_a_new_pull() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    e.fake
+        .set_pulls("o/r", json!([pull_created(1, "open", T1, None, T0)]));
+    e.poll("o/r").await;
+    // Stand-in for the retention purge; no other PR number starts with 1 here.
+    e.ctx.forget("repo:o/r:pull:1").await.unwrap();
+    assert!(e.store.seen("github", "repo:o/r:pull:1").unwrap().is_none());
+
+    let closed = pull_created(1, "closed", T3, Some(T3), T0);
+    let brand_new = pull_created(2, "open", T3, None, T2);
+    e.fake.set_pulls("o/r", json!([closed, brand_new]));
+    e.poll("o/r").await;
+    let ev = e.events();
+    assert_eq!(
+        kinds(&ev),
+        [event::PULL_REQUEST_CLOSED, event::PULL_REQUEST_OPENED]
+    );
+    assert_eq!(ev[0].resource, "github/o/r/pr/1");
+    assert_eq!(ev[1].resource, "github/o/r/pr/2");
+    assert!(e.store.seen("github", "repo:o/r:pull:1").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn expired_closed_snapshot_reopens_without_opened() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    e.fake
+        .set_pulls("o/r", json!([pull_created(1, "closed", T1, Some(T1), T0)]));
+    e.poll("o/r").await;
+    e.ctx.forget("repo:o/r:pull:1").await.unwrap();
+    e.fake
+        .set_pulls("o/r", json!([pull_created(1, "open", T3, None, T0)]));
+    e.poll("o/r").await;
+    assert_eq!(kinds(&e.events()), [event::PULL_REQUEST_REOPENED]);
+
+    // Closed before and closed now with the snapshot gone again: no made-up `merged`.
+    e.ctx.forget("repo:o/r:pull:1").await.unwrap();
+    let mut merged = pull(1, "closed", T4, Some(T4), Some(T4), "sha");
+    merged["created_at"] = json!(T0);
+    e.fake.set_pulls("o/r", json!([merged]));
+    e.poll("o/r").await;
+    assert_eq!(
+        e.events().len(),
+        2,
+        "open in the cursor's list, so this merge is real"
+    );
+    e.ctx.forget("repo:o/r:pull:1").await.unwrap();
+    let mut later = pull(1, "closed", T5, Some(T4), Some(T4), "sha");
+    later["created_at"] = json!(T0);
+    e.fake.set_pulls("o/r", json!([later]));
+    e.poll("o/r").await;
+    assert_eq!(e.events().len(), 2);
+}
+
+#[tokio::test]
+async fn expired_comment_seen_row_gives_edited_not_created() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    let mut c = comment(1, Some(3), T1, "bob", "MEMBER", "v1");
+    c["created_at"] = json!(T0);
+    e.fake.set_comments("o/r", json!([c]));
+    e.poll("o/r").await;
+    e.ctx.forget("repo:o/r:issue_comment:1").await.unwrap();
+    let mut edited = comment(1, Some(3), T3, "bob", "MEMBER", "v2");
+    edited["created_at"] = json!(T0);
+    e.fake.set_comments("o/r", json!([edited]));
+    e.poll("o/r").await;
+    let ev = e.events();
+    assert_eq!(kinds(&ev), [event::ISSUE_COMMENT_EDITED]);
+    assert_eq!(ev[0].data["body"], "v2");
+}
+
+#[tokio::test]
+async fn expired_snapshot_of_merged_pull_makes_no_merged_event() {
+    let mut e = env(&["o/r"]).await;
+    e.empty_repo("o/r");
+    let mut merged = pull(1, "closed", T1, Some(T1), Some(T1), "sha");
+    merged["created_at"] = json!(T0);
+    e.fake.set_pulls("o/r", json!([merged]));
+    e.poll("o/r").await;
+    e.ctx.forget("repo:o/r:pull:1").await.unwrap();
+    // Touched later (e.g. a comment), still merged: the baseline merge was never an event.
+    let mut touched = pull(1, "closed", T3, Some(T1), Some(T1), "sha");
+    touched["created_at"] = json!(T0);
+    e.fake.set_pulls("o/r", json!([touched]));
+    e.poll("o/r").await;
+    assert!(e.events().is_empty(), "{:?}", kinds(&e.events()));
 }

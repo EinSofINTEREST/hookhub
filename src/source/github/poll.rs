@@ -43,6 +43,17 @@ enum Fetched {
     Stop(PollStatus),
 }
 
+/// One GET of a list page.
+enum Page {
+    Items {
+        items: Vec<Value>,
+        etag: Option<String>,
+        next: Option<String>,
+    },
+    NotModified,
+    Stop(PollStatus),
+}
+
 /// Result of one endpoint: `Ok(true)` = new events stored; `Err(status)` ends the poll.
 type Step = std::result::Result<bool, PollStatus>;
 
@@ -88,13 +99,51 @@ impl GithubPoller {
         }
     }
 
+    /// GETs one list page; `field` names the array inside an object body.
+    async fn get_page(
+        &mut self,
+        path: &str,
+        etag: Option<&str>,
+        field: Option<&str>,
+    ) -> Result<Page> {
+        Ok(match self.client.get(path, etag).await? {
+            Response::Modified {
+                mut body,
+                etag,
+                next,
+                rate,
+            } => {
+                self.rate = Some(rate.level());
+                let list = match field {
+                    Some(f) => body.get_mut(f).map(Value::take),
+                    None => Some(body),
+                };
+                let Some(Value::Array(items)) = list else {
+                    bail!(
+                        "GET {} returned an unexpected JSON shape",
+                        strip_query(path)
+                    );
+                };
+                Page::Items { items, etag, next }
+            }
+            Response::NotModified { rate } => {
+                self.rate = Some(rate.level());
+                Page::NotModified
+            }
+            Response::Unreadable { .. } => Page::Stop(PollStatus::Unreadable),
+            Response::RateLimited { wait, rate } => {
+                self.rate = Some(rate.level());
+                Page::Stop(PollStatus::RateLimited(wait))
+            }
+        })
+    }
+
     /// GETs `path` and follows `next` up to `max_pages` or until `done(page)`. Only page 1 is conditional.
     /// Stopping at `max_pages > 1` with a next page left counts in `truncated`.
     async fn fetch(
         &mut self,
         path: String,
         etag: Option<&str>,
-        field: Option<&str>,
         max_pages: usize,
         done: impl Fn(&[Value]) -> bool,
     ) -> Result<Fetched> {
@@ -103,28 +152,13 @@ impl GithubPoller {
         let mut next = Some(path);
         for page in 0..max_pages {
             let Some(path) = next.take() else { break };
-            let resp = self
-                .client
-                .get(&path, if page == 0 { etag } else { None })
-                .await?;
-            match resp {
-                Response::Modified {
-                    mut body,
+            let etag = if page == 0 { etag } else { None };
+            match self.get_page(&path, etag, None).await? {
+                Page::Items {
+                    items: list,
                     etag,
                     next: n,
-                    rate,
                 } => {
-                    self.rate = Some(rate.level());
-                    let list = match field {
-                        Some(f) => body.get_mut(f).map(Value::take),
-                        None => Some(body),
-                    };
-                    let Some(Value::Array(list)) = list else {
-                        bail!(
-                            "GET {} returned an unexpected JSON shape",
-                            strip_query(&path)
-                        );
-                    };
                     if page == 0 {
                         first_etag = etag;
                     }
@@ -135,15 +169,9 @@ impl GithubPoller {
                     }
                     next = n;
                 }
-                Response::NotModified { rate } => {
-                    self.rate = Some(rate.level());
-                    return Ok(Fetched::NotModified);
-                }
-                Response::Unreadable { .. } => return Ok(Fetched::Stop(PollStatus::Unreadable)),
-                Response::RateLimited { wait, rate } => {
-                    self.rate = Some(rate.level());
-                    return Ok(Fetched::Stop(PollStatus::RateLimited(wait)));
-                }
+                // Without an ETag only page 1 can be 304.
+                Page::NotModified => return Ok(Fetched::NotModified),
+                Page::Stop(s) => return Ok(Fetched::Stop(s)),
             }
         }
         // A one-page fetch (the baseline probe) reads one page by intent.
@@ -166,19 +194,21 @@ impl GithubPoller {
         if baseline {
             // Ascending from the start would walk the whole history; the newest item gives the high-water mark.
             let path = format!("{ep}?sort=updated&direction=desc&per_page=1");
-            match self.fetch(path, None, None, 1, |_| false).await? {
+            match self.fetch(path, None, 1, |_| false).await? {
                 Fetched::Items { items, .. } => hw = max_updated(&items),
                 Fetched::NotModified => {}
                 Fetched::Stop(s) => return Ok(Err(s)),
             }
         }
+        // Kept apart from `hw`, which moves while the items are read.
+        let old_hw = if baseline { None } else { hw.clone() };
         let since = hw
             .as_deref()
             .map(|h| format!("since={h}&"))
             .unwrap_or_default();
         let path = format!("{ep}?{since}sort=updated&direction=asc&per_page=100");
         let (items, etag) = match self
-            .fetch(path, etag.as_deref(), None, MAX_PAGES, |_| false)
+            .fetch(path, etag.as_deref(), MAX_PAGES, |_| false)
             .await?
         {
             Fetched::Items { items, etag } => (items, etag),
@@ -203,9 +233,21 @@ impl GithubPoller {
             };
             let seen_key = format!("repo:{repo}:{}:{}", kind.seen(), c.id);
             let edited = match ctx.seen(&seen_key).await?.as_deref() {
-                None => false,
                 Some(prev) if prev < c.updated_at => true,
                 Some(_) => continue,
+                // Seen rows expire after the retention period; a comment that existed at the last
+                // poll is not new, so it can only have been edited.
+                None if existed_before(c.created_at, old_hw.as_deref()) => {
+                    if c.updated_at <= c.created_at {
+                        batch.seen.push(SeenUpdate {
+                            object_key: seen_key,
+                            version: c.updated_at.to_owned(),
+                        });
+                        continue;
+                    }
+                    true
+                }
+                None => false,
             };
             batch.seen.push(SeenUpdate {
                 object_key: seen_key,
@@ -227,7 +269,8 @@ impl GithubPoller {
         let baseline = cursor.is_none();
         let old_hw = cursor_field(&cursor, "hw").filter(|h| is_timestamp(h));
         let etag = cursor_field(&cursor, "etag");
-        let mut open = open_pulls(cursor.as_ref())?;
+        let old_open = open_pulls(cursor.as_ref())?;
+        let mut open = old_open.clone();
         let path = format!("/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=50");
         let stop_at = old_hw.clone();
         let reached_hw = move |page: &[Value]| {
@@ -239,7 +282,7 @@ impl GithubPoller {
         // shortcut: changes older than the 10th page are lost for good (reported as `truncated`); keep a
         // paging position in the cursor if busy repositories hit this.
         let (items, etag) = match self
-            .fetch(path, etag.as_deref(), None, MAX_PAGES, reached_hw)
+            .fetch(path, etag.as_deref(), MAX_PAGES, reached_hw)
             .await?
         {
             Fetched::Items { items, etag } => (items, etag),
@@ -267,6 +310,10 @@ impl GithubPoller {
             let seen_key = format!("repo:{repo}:pull:{}", p.number);
             let prev: Option<PullSnap> = match ctx.seen(&seen_key).await? {
                 Some(s) => Some(serde_json::from_str(&s).context("corrupt pull snapshot")?),
+                // The snapshot expired (retention), but the PR existed at the last poll.
+                None if existed_before(p.created_at, old_hw.as_deref()) => {
+                    Some(assumed_snapshot(old_open.get(&p.number), &p.snap))
+                }
                 None => None,
             };
             if prev.as_ref() == Some(&p.snap) {
@@ -292,25 +339,56 @@ impl GithubPoller {
         let key = format!("repo:{repo}:runs");
         let cursor = ctx.cursor(&key).await?;
         let baseline = cursor.is_none();
-        let etag = cursor_field(&cursor, "etag");
         let window = ymd((self.now)().saturating_sub(RUNS_WINDOW_SECS));
-        let path = format!(
+        // A new window start means a new URL: the stored page ETags no longer apply.
+        let old_etags: Vec<Option<String>> = match &cursor {
+            Some(c) if c["window"].as_str() == Some(window.as_str()) => c["etags"]
+                .as_array()
+                .map(|a| a.iter().map(|e| e.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let base = format!(
             "/repos/{repo}/actions/runs?status=completed&created=%3E%3D{window}&per_page=100"
         );
-        let (items, etag) = match self
-            .fetch(
-                path,
-                etag.as_deref(),
-                Some("workflow_runs"),
-                MAX_PAGES,
-                |_| false,
-            )
-            .await?
-        {
-            Fetched::Items { items, etag } => (items, etag),
-            Fetched::NotModified => return Ok(Ok(false)),
-            Fetched::Stop(s) => return Ok(Err(s)),
-        };
+        // Every page is conditional: a re-run on page 2 changes page 2 only, so a 304 on page 1
+        // says nothing about the rest. Unchanged pages cost one 304 each.
+        let mut items = Vec::new();
+        let mut etags = Vec::new();
+        let mut more = true;
+        for page in 1..=MAX_PAGES {
+            let old = old_etags.get(page - 1).cloned().flatten();
+            let path = format!("{base}&page={page}");
+            match self
+                .get_page(&path, old.as_deref(), Some("workflow_runs"))
+                .await?
+            {
+                Page::Items {
+                    items: list,
+                    etag,
+                    next,
+                } => {
+                    items.extend(list);
+                    etags.push(etag);
+                    more = next.is_some();
+                }
+                // A 304 has no `Link`; keep walking the pages known from last time.
+                Page::NotModified => {
+                    etags.push(old);
+                    more = page < old_etags.len();
+                }
+                Page::Stop(s) => return Ok(Err(s)),
+            }
+            if !more {
+                break;
+            }
+        }
+        if more {
+            self.truncated += 1;
+        }
+        if items.is_empty() && etags == old_etags {
+            return Ok(Ok(false));
+        }
         let open = open_pulls(ctx.cursor(&format!("repo:{repo}:pulls")).await?.as_ref())?;
         let mut batch = Batch::default();
         for item in &items {
@@ -342,7 +420,7 @@ impl GithubPoller {
         }
         batch
             .cursors
-            .push((key, json!({ "etag": etag, "window": window })));
+            .push((key, json!({ "etags": etags, "window": window })));
         Ok(Ok(ctx.commit(batch).await?.inserted > 0))
     }
 
@@ -498,6 +576,7 @@ fn present_ts(item: &Value, key: &str) -> Option<Option<String>> {
 struct Comment<'a> {
     id: u64,
     updated_at: &'a str,
+    created_at: &'a str,
     html_url: &'a str,
     /// `None` when the comment is not on a pull request.
     number: Option<u64>,
@@ -510,6 +589,7 @@ fn parse_comment(item: &Value) -> Option<Comment<'_>> {
     Some(Comment {
         id: item["id"].as_u64()?,
         updated_at: timestamp(&item["updated_at"])?,
+        created_at: timestamp(&item["created_at"])?,
         html_url,
         number: pr_number(html_url),
         actor: actor(&item["user"], &item["author_association"])?,
@@ -612,6 +692,29 @@ enum Transition {
     Closed,
     Merged,
     Reopened,
+}
+
+/// Created strictly before the previous high-water mark, so it was listed at the last poll.
+/// Strict: a new item in the same second as `hw` must still count as new.
+fn existed_before(created_at: &str, old_hw: Option<&str>) -> bool {
+    old_hw.is_some_and(|h| created_at < h)
+}
+
+/// Stand-in for an expired snapshot: open with the remembered head if it was in the open list,
+/// else closed exactly as it is now, so that "closed before, closed now" yields no new `merged`.
+fn assumed_snapshot(open_head: Option<&String>, now: &PullSnap) -> PullSnap {
+    match open_head {
+        Some(head) => PullSnap {
+            state: "open".to_owned(),
+            merged_at: None,
+            closed_at: None,
+            head_sha: head.clone(),
+        },
+        None => PullSnap {
+            state: "closed".to_owned(),
+            ..now.clone()
+        },
+    }
 }
 
 /// A merge yields `Merged` only; `Closed` means closed without merge.
@@ -837,7 +940,7 @@ mod tests {
     #[test]
     fn comment_event_fields_and_truncation() {
         let item = json!({
-            "id": 5, "updated_at": "2026-12-02T08:56:02Z",
+            "id": 5, "updated_at": "2026-12-02T08:56:02Z", "created_at": "2026-12-01T00:00:00Z",
             "html_url": "https://github.com/o/r/pull/12#issuecomment-5",
             "user": { "login": "alice", "type": "User" }, "author_association": "MEMBER",
             "body": "x".repeat(BODY_LIMIT + 10),
@@ -854,7 +957,7 @@ mod tests {
         assert!(!e.summary.contains('x'));
 
         let review = json!({
-            "id": 6, "updated_at": "2026-12-02T08:56:03Z",
+            "id": 6, "updated_at": "2026-12-02T08:56:03Z", "created_at": "2026-12-01T00:00:00Z",
             "html_url": "https://github.com/o/r/pull/3#discussion_r6",
             "user": { "login": "bob", "type": "Bot" }, "author_association": "NONE",
             "body": "secret plan", "path": "src/a.rs", "line": 4,
@@ -979,11 +1082,11 @@ mod tests {
             assert!(parse_run(&r).is_none(), "missing {key}");
         }
         let comment = json!({
-            "id": 1, "updated_at": "2026-12-02T11:00:00Z", "html_url": "u", "body": null,
+            "id": 1, "updated_at": "2026-12-02T11:00:00Z", "html_url": "u", "body": null, "created_at": "2026-12-01T00:00:00Z",
             "user": { "login": "a", "type": "User" }, "author_association": "NONE",
         });
         assert!(parse_comment(&comment).is_some());
-        for key in ["body", "author_association"] {
+        for key in ["body", "author_association", "created_at"] {
             let mut c = comment.clone();
             c.as_object_mut().unwrap().remove(key);
             assert!(parse_comment(&c).is_none(), "missing {key}");
