@@ -49,6 +49,9 @@ pub struct FakeState {
     /// `Link` header sent on 200 responses when set.
     pub link: Option<String>,
     pub injected: VecDeque<Injected>,
+    /// `path` or `path?query` -> (200 body, own `Link` header). Checked before `routes`; the global
+    /// `link` is not added to these.
+    pub pages: HashMap<String, (Value, Option<String>)>,
 }
 
 pub struct FakeGithub {
@@ -184,12 +187,27 @@ async fn handle(
         return reply_with(status, out, reply.body);
     }
 
-    let Some(body) = state.routes.get(uri.path()).cloned() else {
-        return reply_with(
-            StatusCode::NOT_FOUND,
-            out,
-            json!({ "message": "Not Found" }),
-        );
+    let full = match uri.query() {
+        Some(q) => format!("{}?{q}", uri.path()),
+        None => uri.path().to_owned(),
+    };
+    let page = state
+        .pages
+        .get(&full)
+        .or_else(|| state.pages.get(uri.path()))
+        .cloned();
+    let (body, link) = match page {
+        Some(page) => page,
+        None => {
+            let Some(body) = state.routes.get(uri.path()).cloned() else {
+                return reply_with(
+                    StatusCode::NOT_FOUND,
+                    out,
+                    json!({ "message": "Not Found" }),
+                );
+            };
+            (body, state.link.clone())
+        }
     };
     let etag = etag_of(&body, uri.query());
     out.push(("etag".into(), etag.clone()));
@@ -197,8 +215,8 @@ async fn handle(
     if if_none_match == Some(etag.as_str()) {
         return reply_with(StatusCode::NOT_MODIFIED, out, Value::Null);
     }
-    if let Some(link) = &state.link {
-        out.push(("link".into(), link.clone()));
+    if let Some(link) = link {
+        out.push(("link".into(), link));
     }
     reply_with(StatusCode::OK, out, body)
 }
