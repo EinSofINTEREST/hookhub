@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::api::{GITHUB_LOGIN_META, SCAN_LIMIT};
 use crate::event::Event;
-use crate::store::{Store, Subscription};
+use crate::store::{DeadLetter, Store, Subscription};
 
 const SCAN_BATCH: usize = 500;
 
@@ -604,11 +604,17 @@ async fn retry_dead_letters(
             break;
         }
         let s = shared.clone();
+        // Under the lock, so the row, its subscription and its event belong together.
         let loaded = blocking(move || {
+            let _guard = lock(&s.lock)?;
             let Some(dl) = s.store.dead_letter(id)? else {
                 return Ok(None);
             };
-            let sub = s.store.subscription(&dl.subscription)?;
+            // A subscription deleted and created again under the same name is another one.
+            let sub = s
+                .store
+                .subscription(&dl.subscription)?
+                .filter(|sub| sub.id == dl.sub_id);
             let event = s.store.event_by_seq(dl.event_seq)?;
             Ok(Some((dl, sub, event)))
         })
@@ -643,34 +649,53 @@ async fn retry_dead_letters(
             ),
         }
         let s = shared.clone();
-        blocking(move || {
-            let _guard = lock(&s.lock)?;
-            if !s
-                .store
-                .subscription(&sub.name)?
-                .is_some_and(|cur| same_definition(&cur, &sub))
-            {
-                info!(
-                    dead_letter = id,
-                    subscription = sub.name,
-                    "dead letter kept: subscription changed during the retry"
-                );
-                return Ok(());
-            }
-            match reason {
-                None => s.store.delete_dead_letter(id)?,
-                Some(r) => {
-                    let attempts = u32::try_from(dl.attempts)
-                        .unwrap_or(u32::MAX)
-                        .saturating_add(1);
-                    s.store.update_dead_letter(id, attempts, &r)?
-                }
-            };
-            Ok(())
-        })
-        .await?;
+        blocking(move || record_retry(&s, &dl, &sub, reason)).await?;
     }
     Ok(())
+}
+
+/// Deletes (success) or updates (failure) the retried row. Writes nothing and returns `false`
+/// when the subscription was redefined or the row is not the one read before the attempt (ids
+/// are reused once retention deleted a row).
+fn record_retry(
+    shared: &Shared,
+    dl: &DeadLetter,
+    sub: &Subscription,
+    reason: Option<String>,
+) -> Result<bool> {
+    let _guard = lock(&shared.lock)?;
+    let store = &shared.store;
+    if !store
+        .subscription(&sub.name)?
+        .is_some_and(|cur| same_definition(&cur, sub))
+    {
+        info!(
+            dead_letter = dl.id,
+            subscription = sub.name,
+            "dead letter kept: subscription changed during the retry"
+        );
+        return Ok(false);
+    }
+    let same_row = store.dead_letter(dl.id)?.is_some_and(|cur| {
+        (cur.sub_id, cur.event_seq, &cur.failed_at) == (dl.sub_id, dl.event_seq, &dl.failed_at)
+    });
+    if !same_row {
+        debug!(
+            dead_letter = dl.id,
+            "dead letter changed during the retry; nothing recorded"
+        );
+        return Ok(false);
+    }
+    match reason {
+        None => store.delete_dead_letter(dl.id)?,
+        Some(r) => {
+            let attempts = u32::try_from(dl.attempts)
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
+            store.update_dead_letter(dl.id, attempts, &r)?
+        }
+    };
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -823,6 +848,50 @@ mod tests {
             err.contains("webhook worker 'w' failed") && err.contains("poisoned"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn retry_outcome_is_recorded_only_on_the_row_it_was_sent_for() {
+        use crate::event::Filter;
+        use crate::store::NewSubscription;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let sub = store
+            .create_subscription(&NewSubscription {
+                name: "w".into(),
+                filter: Filter::default(),
+                sink: serde_json::json!({ "type": "webhook", "url": "http://a.test/", "secret_file": "/s" }),
+                ttl_secs: None,
+            })
+            .unwrap();
+        let (webhooks, _manager) = new(
+            store.clone(),
+            Arc::default(),
+            Arc::new(Notify::new()),
+            Schedule::default(),
+        )
+        .unwrap();
+        let shared = &webhooks.shared;
+        let id = store.add_dead_letter(sub.id, 3, 1, "HTTP 404").unwrap();
+        let read = store.dead_letter(id).unwrap().unwrap();
+
+        // Retention deleted the row and another dead letter took its id.
+        store.delete_dead_letter(id).unwrap();
+        assert_eq!(store.add_dead_letter(sub.id, 9, 1, "HTTP 410").unwrap(), id);
+        assert!(!record_retry(shared, &read, &sub, None).unwrap());
+        assert!(!record_retry(shared, &read, &sub, Some("HTTP 500".into())).unwrap());
+        let other = store.dead_letter(id).unwrap().unwrap();
+        assert_eq!(
+            (other.event_seq, other.attempts, other.last_error.as_str()),
+            (9, 1, "HTTP 410")
+        );
+
+        let read = other;
+        assert!(record_retry(shared, &read, &sub, Some("HTTP 500".into())).unwrap());
+        assert_eq!(store.dead_letter(id).unwrap().unwrap().attempts, 2);
+        let read = store.dead_letter(id).unwrap().unwrap();
+        assert!(record_retry(shared, &read, &sub, None).unwrap());
+        assert!(store.dead_letter(id).unwrap().is_none());
     }
 
     #[test]

@@ -257,6 +257,15 @@ impl Hub {
         self.store.dead_letters(Some(name)).unwrap()
     }
 
+    /// Cursor at `seq` and `last_error` cleared: a delivery's outcome is written in that order.
+    async fn wait_delivered(&self, name: &str, seq: i64) {
+        wait_until(&format!("{name} delivered up to {seq}"), || {
+            let sub = self.sub(name);
+            sub.cursor_seq == seq && sub.last_error.is_none()
+        })
+        .await;
+    }
+
     async fn wait_cursor(&self, name: &str, seq: i64) {
         wait_until(&format!("cursor of {name} at {seq}"), || {
             self.sub(name).cursor_seq == seq
@@ -283,7 +292,7 @@ async fn third_attempt_delivers_with_one_id_fresh_timestamps_and_valid_signature
     let [seq] = h.commit(vec![event("a", REVIEW)])[..] else {
         unreachable!()
     };
-    h.wait_cursor("w", seq).await;
+    h.wait_delivered("w", seq).await;
     let stored = h.store.event_by_seq(seq).unwrap().unwrap();
 
     let reqs = r.requests();
@@ -315,7 +324,6 @@ async fn third_attempt_delivers_with_one_id_fresh_timestamps_and_valid_signature
         assert!(body.get("raw").is_none());
     }
     assert!(stamps[2] > stamps[0], "{stamps:?}");
-    assert_eq!(h.sub("w").last_error, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -324,7 +332,7 @@ async fn exhausted_event_becomes_a_dead_letter_and_the_next_one_is_delivered() {
     let r = receiver(&[500, 500, 500], 200).await;
     h.webhook("w", &r.url("/hook")).await;
     let seqs = h.commit(vec![event("a", REVIEW), event("b", REVIEW)]);
-    h.wait_cursor("w", seqs[1]).await;
+    h.wait_delivered("w", seqs[1]).await;
 
     let dl = h.dead_letters("w");
     assert_eq!(dl.len(), 1, "{dl:?}");
@@ -335,7 +343,6 @@ async fn exhausted_event_becomes_a_dead_letter_and_the_next_one_is_delivered() {
     assert_eq!(reqs.len(), 4);
     let second = h.store.event_by_seq(seqs[1]).unwrap().unwrap();
     assert_eq!(reqs[3].headers["webhook-id"], second.id);
-    assert_eq!(h.sub("w").last_error, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -436,16 +443,26 @@ async fn slow_receiver_does_not_hold_up_other_subscriptions() {
     let slow = receiver(&[], 200).await;
     slow.set_delay(Duration::from_millis(1500));
     let quick = receiver(&[], 200).await;
-    h.webhook("slow", &slow.url("/hook")).await;
-    h.webhook("quick", &quick.url("/hook")).await;
-    let [seq] = h.commit(vec![event("a", REVIEW)])[..] else {
+    h.webhook_with("slow", &slow.url("/hook"), json!({ "kinds": [REVIEW] }))
+        .await;
+    h.webhook_with(
+        "quick",
+        &quick.url("/hook"),
+        json!({ "kinds": ["github.other.*"] }),
+    )
+    .await;
+    let [held] = h.commit(vec![event("a", REVIEW)])[..] else {
         unreachable!()
     };
+    wait_until("slow request in flight", || slow.count() == 1).await;
     let started = Instant::now();
+    let [seq] = h.commit(vec![event("b", "github.other.x")])[..] else {
+        unreachable!()
+    };
     h.wait_cursor("quick", seq).await;
     assert!(started.elapsed() < Duration::from_millis(1000));
-    assert_eq!(slow.count(), 1);
-    assert!(h.sub("slow").cursor_seq < seq);
+    assert_eq!(quick.count(), 1);
+    assert!(h.sub("slow").cursor_seq < held);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -565,12 +582,12 @@ async fn dead_letter_api_lists_and_retries() {
     assert_eq!(h.sub("w").cursor_seq, seq);
 }
 
-/// Two dead letters of `w` on a receiver that answers 404 once per event, then `then`.
-async fn two_dead_letters(h: &Hub, r: &FakeReceiver) -> Vec<i64> {
-    h.webhook("w", &r.url("/hook")).await;
+/// Two dead letters of `name` on a receiver that answers 404 once per event, then `then`.
+async fn two_dead_letters(h: &Hub, name: &str, r: &FakeReceiver) -> Vec<i64> {
+    h.webhook(name, &r.url("/hook")).await;
     let seqs = h.commit(vec![event("a", REVIEW), event("b", REVIEW)]);
-    h.wait_cursor("w", seqs[1]).await;
-    let ids: Vec<i64> = h.dead_letters("w").iter().map(|d| d.id).collect();
+    h.wait_cursor(name, seqs[1]).await;
+    let ids: Vec<i64> = h.dead_letters(name).iter().map(|d| d.id).collect();
     assert_eq!(ids.len(), 2);
     ids
 }
@@ -581,15 +598,16 @@ async fn retry_to_an_old_definition_keeps_the_dead_letter() {
     let h = hub(fast(3)).await;
     let old = receiver(&[404, 404], 200).await;
     let new = receiver(&[], 200).await;
-    let ids = two_dead_letters(&h, &old).await;
+    // Names are unique per log-asserting test: `cargo test` shares one log between tests.
+    let ids = two_dead_letters(&h, "kept", &old).await;
     old.set_delay(Duration::from_millis(400));
 
     let (status, _) = h.post(&format!("/v1/dead-letters/{}/retry", ids[0])).await;
     assert_eq!(status, 202);
     wait_until("retry in flight", || old.count() == 3).await;
-    h.webhook("w", &new.url("/hook")).await;
+    h.webhook("kept", &new.url("/hook")).await;
     wait_until("retry outcome", || {
-        log_lines("dead letter kept: subscription changed", "w") == 1
+        log_lines("dead letter kept: subscription changed", "kept") == 1
     })
     .await;
     // The old receiver's 200 does not count for the new definition.
@@ -602,7 +620,7 @@ async fn retry_to_an_old_definition_keeps_the_dead_letter() {
 async fn failed_retry_keeps_the_row_and_retries_run_one_at_a_time() {
     let h = hub(fast(3)).await;
     let r = receiver(&[404, 404, 500], 200).await;
-    let ids = two_dead_letters(&h, &r).await;
+    let ids = two_dead_letters(&h, "w", &r).await;
 
     // The first row fails again and is updated in place, not deleted and re-added.
     let (status, _) = h.post(&format!("/v1/dead-letters/{}/retry", ids[0])).await;
@@ -827,8 +845,8 @@ async fn daemon_starts_restarts_and_stops_workers_with_the_subscriptions() {
     let ok = receiver(&[], 200).await;
     let seq = {
         let store = store_of(&tmp);
-        create(&store, "w", &failing.url("/w"), &secret, None);
-        create(&store, "t", &ok.url("/t"), &secret, Some(1));
+        create(&store, "redef", &failing.url("/w"), &secret, None);
+        create(&store, "expiring", &ok.url("/t"), &secret, Some(1));
         commit(&store, vec![event("a", REVIEW)])[0]
     };
     let schedule = Schedule {
@@ -846,11 +864,11 @@ async fn daemon_starts_restarts_and_stops_workers_with_the_subscriptions() {
     // A changed definition is picked up between attempts.
     let sink = json!({ "type": "webhook", "url": ok.url("/w"), "secret_file": secret });
     let put = http
-        .put(d.url("/v1/subscriptions/w?replace=true"))
+        .put(d.url("/v1/subscriptions/redef?replace=true"))
         .body(json!({ "sink": sink }).to_string());
     assert_eq!(d.send(put).await.0, 200);
     wait_until_async("cursor of w", || async {
-        d.send(http.get(d.url("/v1/subscriptions/w"))).await.1["cursor_seq"] == seq
+        d.send(http.get(d.url("/v1/subscriptions/redef"))).await.1["cursor_seq"] == seq
     })
     .await;
     assert!(ok.requests().iter().any(|r| r.path == "/w"));
@@ -860,18 +878,18 @@ async fn daemon_starts_restarts_and_stops_workers_with_the_subscriptions() {
 
     // TTL expiry stops t's idle worker.
     wait_until("t expired", || {
-        log_lines("webhook worker stopped", "t") == 1
+        log_lines("webhook worker stopped", "expiring") == 1
     })
     .await;
 
-    assert_eq!(log_lines("webhook worker stopped", "w"), 1);
-    let (status, _) = d.send(http.delete(d.url("/v1/subscriptions/w"))).await;
+    assert_eq!(log_lines("webhook worker stopped", "redef"), 1);
+    let (status, _) = d.send(http.delete(d.url("/v1/subscriptions/redef"))).await;
     assert_eq!(status, 204);
     wait_until("w deleted", || {
-        log_lines("webhook worker stopped", "w") == 2
+        log_lines("webhook worker stopped", "redef") == 2
     })
     .await;
-    assert_eq!(log_lines("webhook worker started", "w"), 2);
+    assert_eq!(log_lines("webhook worker started", "redef"), 2);
     d.stop().await.unwrap();
 }
 
