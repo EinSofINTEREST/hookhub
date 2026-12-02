@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  # Avoid running twice (push and pull_request) on PR branches.
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The runner's rustup reads rust-toolchain.toml (1.99.1 + clippy, rustfmt, llvm-tools) and installs it.
+      - run: rustup show active-toolchain
+      - run: make fmt
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The runner's rustup reads rust-toolchain.toml (1.99.1 + clippy, rustfmt, llvm-tools) and installs it.
+      - run: rustup show active-toolchain
+      - run: make lint
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The runner's rustup reads rust-toolchain.toml (1.99.1 + clippy, rustfmt, llvm-tools) and installs it.
+      - run: rustup show active-toolchain
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151,cargo-llvm-cov@0.9.1
+      # make coverage runs the tests through nextest and enforces the threshold, so it replaces make test.
+      - run: make coverage
