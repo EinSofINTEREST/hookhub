@@ -22,3 +22,6 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = "warn"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }

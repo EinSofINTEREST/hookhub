@@ -153,6 +153,7 @@ hookhub 는 변경 감지기다. GitHub 를 폴링해 변경 (코멘트 · 리�
 - `id`: `hex(sha256(dedup_key))` 앞 32자. **공개 식별자** — 전달 JSON 과 웹훅 `webhook-id` 헤더에 싣는다. 같은 객체 상태는 폴링 · 나중의 push 어느 쪽으로 와도 같은 id.
 - `actor`: 행위자가 사람 · 봇으로 특정되는 이벤트에만 채운다. `type` 은 GitHub `user.type` (`User` · `Bot` · …), `association` 은 응답의 `author_association`. 그 밖은 `null` (아래 표). 구독 필터의 `exclude_actors` · `min_association` · 허용 봇이 이 필드를 쓴다 ([5. 구독 모델과 등록 API](#5-구독-모델과-등록-api)).
 - `summary`: hookhub 가 만든 짧은 문장. **외부 작성 가능 텍스트 (PR 제목 · 본문 · check 출력) 를 넣지 않는다** — 작성자 필터를 통과한 이벤트의 `data.body` 만 외부 텍스트를 싣는다.
+- **actor 가 `null` 인 이벤트의 `data` 에는 저장소 밖 사람이 고르거나 만들 수 있는 문자열을 싣지 않는다** (브랜치 이름 · 워크플로 이름 · login). 이 이벤트들은 작성자 필터를 건너뛰므로, 거기에 실린 텍스트는 외부 작성자 차단을 우회한다. 그래서 `pull_request.closed/merged/reopened` 의 `data` 는 `number` · `head_sha` · `draft`, `workflow_run.completed` 는 `run_id` · `run_attempt` · `conclusion` · `head_sha` · `event` · `workflow_id` 만 담는다. 뺀 값은 `raw` 에 남아 `?raw=true` 로만 조회된다.
 - `data.body` 는 4 KiB 에서 자르고 `body_truncated` 표시. 원본 JSON 은 `events.raw` 에 저장만 하고 전달하지 않는다 (`GET /v1/events/{id|seq}?raw=true` 로만).
 - `resource`: 경로형 — PR 에 연결되면 `github/{o}/{r}/pr/{n}`, 아니면 `github/{o}/{r}`. check run · `checks_completed` 는 PR head sha 로 조회하므로 PR 을 안다. workflow run 은 `pull_requests[]` (pull_request · pull_request_target run 에서만 채워짐, S5) 가 비면 `head_sha` 를 열린 PR head 와 대조한다.
 
