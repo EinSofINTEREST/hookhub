@@ -65,8 +65,9 @@ pub(super) async fn poll(
         let sub = stream_subscription(store, &n)?;
         let mut cursor = sub.cursor_seq;
         if let Some(after) = q.after {
-            // A future seq would silently skip events that have not been stored yet.
-            if after > store.max_seq()? {
+            // Moving past the newest event would silently skip events not stored yet. Anything up
+            // to the current cursor is already acked, even after retention deleted those events.
+            if after > sub.cursor_seq.max(store.max_seq()?) {
                 return Err(ApiError::Invalid(format!(
                     "after {after} is beyond the newest event"
                 )));

@@ -26,7 +26,11 @@ async fn spawn_with(github: Github) -> Api {
 }
 
 async fn spawn_state(github: Github, scan_limit: usize) -> Api {
-    let store = Arc::new(Store::open_in_memory().unwrap());
+    spawn_store(Store::open_in_memory().unwrap(), github, scan_limit).await
+}
+
+async fn spawn_store(store: Store, github: Github, scan_limit: usize) -> Api {
+    let store = Arc::new(store);
     let notify = Arc::new(Notify::new());
     let state = ApiState::new(
         store.clone(),
@@ -553,6 +557,32 @@ async fn ack_with_limit_zero_and_future_after() {
     }
     let (status, v) = api.get("/v1/subscriptions/nope/events").await;
     assert_error(status, &v, StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
+async fn ack_up_to_the_cursor_stays_valid_after_events_are_purged() {
+    let tmp = Tmp::new();
+    let db = tmp.0.join("hookhub.db");
+    let api = spawn_store(
+        Store::open(&db).unwrap(),
+        Github::default(),
+        hookhub::api::SCAN_LIMIT,
+    )
+    .await;
+    api.put("s", stream()).await;
+    api.commit(vec![member("a"), member("b"), member("c")]);
+    assert_eq!(api.poll("s", "after=3").await, (vec![], 3));
+    // Retention may delete every event while the cursor stays; a second connection simulates it.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM events", [])
+        .unwrap();
+    assert_eq!(api.store.max_seq().unwrap(), 0);
+    assert_eq!(api.poll("s", "after=3").await, (vec![], 3));
+    assert_eq!(api.poll("s", "after=2").await, (vec![], 3));
+    let (status, v) = api.get("/v1/subscriptions/s/events?after=4").await;
+    assert_error(status, &v, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_eq!(api.cursor("s"), 3);
 }
 
 #[tokio::test]
