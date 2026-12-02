@@ -29,6 +29,7 @@ pub struct Recorded {
 pub struct Injected {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    pub body: Value,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,8 +115,19 @@ impl FakeGithub {
 
     /// The next `count` requests get `status` with `headers` and no routing.
     pub fn inject(&self, count: usize, status: u16, headers: &[(&str, &str)]) {
+        self.inject_with_body(count, status, headers, json!({ "message": "injected" }));
+    }
+
+    pub fn inject_with_body(
+        &self,
+        count: usize,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) {
         let reply = Injected {
             status,
+            body,
             headers: headers
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -169,7 +181,7 @@ async fn handle(
         out.retain(|(k, _)| !reply.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)));
         out.extend(reply.headers);
         let status = StatusCode::from_u16(reply.status).unwrap();
-        return reply_with(status, out, json!({ "message": "injected" }));
+        return reply_with(status, out, reply.body);
     }
 
     let Some(body) = state.routes.get(uri.path()).cloned() else {

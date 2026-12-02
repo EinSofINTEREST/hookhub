@@ -162,6 +162,13 @@ impl GithubClient {
             {
                 Ok(rate_limited(&headers, rate))
             }
+            StatusCode::FORBIDDEN if is_secondary_rate_limit(resp).await => {
+                // Reset headers describe the primary limit, not this one: use the default wait.
+                Ok(Response::RateLimited {
+                    wait: DEFAULT_RATE_LIMIT_WAIT,
+                    rate,
+                })
+            }
             StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Ok(Response::Unreadable {
                 status: status.as_u16(),
             }),
@@ -185,6 +192,22 @@ impl GithubClient {
         url.strip_prefix(&self.base_url)
             .filter(|rest| rest.starts_with('/'))
     }
+}
+
+/// A secondary-limit 403 may lack both `retry-after` and a zero `remaining`; only its
+/// `message` tells. An unreadable or non-JSON body is not evidence, so it counts as "no".
+async fn is_secondary_rate_limit(resp: reqwest::Response) -> bool {
+    let Ok(bytes) = resp.bytes().await else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| {
+            v["message"]
+                .as_str()
+                .map(|m| m.to_ascii_lowercase().contains("rate limit"))
+        })
+        .unwrap_or(false)
 }
 
 fn outcome_name(r: &Response) -> &'static str {

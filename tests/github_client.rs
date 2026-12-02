@@ -262,3 +262,39 @@ async fn injected_rate_header_replaces_default() {
     };
     assert_eq!(rate.remaining, Some(0));
 }
+
+#[tokio::test]
+async fn forbidden_with_secondary_rate_limit_message_is_rate_limited() {
+    let fake = spawn().await;
+    fake.set_rate(5000, 4000, 1);
+    fake.inject_with_body(
+        1,
+        403,
+        &[],
+        json!({ "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again." }),
+    );
+    let resp = client(&fake).get(COMMENTS, None).await.unwrap();
+    assert!(
+        matches!(resp, Response::RateLimited { wait, .. } if wait == Duration::from_secs(60)),
+        "{resp:?}"
+    );
+}
+
+#[tokio::test]
+async fn forbidden_with_other_or_missing_message_is_unreadable() {
+    let fake = spawn().await;
+    fake.set_rate(5000, 4000, 1);
+    let c = client(&fake);
+    for body in [
+        json!({ "message": "Resource not accessible by personal access token" }),
+        json!({ "documentation_url": "https://docs.github.com" }),
+        json!("<html>Forbidden</html>"),
+    ] {
+        fake.inject_with_body(1, 403, &[], body.clone());
+        assert_eq!(
+            c.get(COMMENTS, None).await.unwrap(),
+            Response::Unreadable { status: 403 },
+            "{body}"
+        );
+    }
+}
