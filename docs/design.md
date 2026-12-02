@@ -597,7 +597,7 @@ WantedBy=default.target
 ```text
 systemctl --user daemon-reload
 systemctl --user enable --now hookhub
-loginctl enable-linger "$USER"        # 시스템 설정 변경 — 사용자가 직접 실행. 로그아웃 뒤에도 서비스 유지
+sudo loginctl enable-linger "$USER"   # 시스템 설정 변경 — 사용자가 직접 실행. 로그아웃 뒤에도 서비스 유지
 loginctl show-user "$USER" -p Linger  # Linger=yes 확인
 journalctl --user -u hookhub -f       # 로그
 ```
