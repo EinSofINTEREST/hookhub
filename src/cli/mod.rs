@@ -1,3 +1,4 @@
+pub mod daemon;
 mod secret;
 mod show;
 mod status;
@@ -191,8 +192,11 @@ pub fn run(cli: Cli) -> Result<()> {
             Config::load(&dirs)?;
             Ok(())
         }
+        Command::Daemon {
+            check_config: false,
+        } => daemon::main(),
         // Failing loudly keeps unimplemented commands from looking like they succeeded.
-        Command::Daemon { .. } | Command::Dlq(_) => bail!("not implemented yet"),
+        Command::Dlq(_) => bail!("not implemented yet"),
         Command::Secret(SecretCommand::New { path }) => secret::new(Path::new(&path)),
         Command::Sub(SubCommand::Add {
             name,

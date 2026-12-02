@@ -113,8 +113,13 @@ fn missing_config_file_exits_two() {
 #[test]
 fn unimplemented_commands_exit_two() {
     let tmp = Tmp::new();
-    assert_rejected(&tmp.run("", &["daemon"]), "not implemented yet");
     assert_rejected(&tmp.run("", &["dlq", "ls"]), "not implemented yet");
+}
+
+#[test]
+fn daemon_without_github_token_exits_two() {
+    let tmp = Tmp::new();
+    assert_rejected(&tmp.run("", &["daemon"]), "no GitHub token");
 }
 
 const SUB_ADD: &[&str] = &["sub", "add", "x"];

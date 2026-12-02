@@ -5,6 +5,7 @@ use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::subscriptions::missing;
@@ -84,7 +85,12 @@ pub(super) async fn poll(
     }
 
     let scan_limit = state.scan_limit;
+    let mut cursor = cursor;
     loop {
+        // Checked before every scan, so a request arriving during shutdown never waits.
+        if state.shutting_down() {
+            return Ok(Json(json!({ "events": [], "cursor_seq": cursor })));
+        }
         // Created before the scan so a commit between the scan and the wait still wakes us.
         let notified = state.inner.notify.notified();
         let s = state.inner.clone();
@@ -94,6 +100,7 @@ pub(super) async fn poll(
             let Scanned { events, cursor, .. } = scanned;
             return Ok(Json(json!({ "events": events, "cursor_seq": cursor })));
         }
+        cursor = scanned.cursor;
         // The cursor moved and more events may already be stored: waiting could sleep past them.
         if scanned.capped {
             continue;
@@ -101,7 +108,19 @@ pub(super) async fn poll(
         tokio::select! {
             _ = notified => {}
             _ = tokio::time::sleep_until(deadline) => {}
+            () = shutdown(state.shutdown.clone()) => {}
         }
+    }
+}
+
+/// Resolves once the daemon stops (or its sender is gone); never without a receiver.
+async fn shutdown(rx: Option<watch::Receiver<bool>>) {
+    match rx {
+        // `wait_for` sees the current value first, so a flip before this call is not missed.
+        Some(mut rx) => {
+            let _ = rx.wait_for(|stop| *stop).await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -212,6 +231,45 @@ mod tests {
     use crate::config::{Github, Secret};
     use crate::event::Filter;
     use crate::store::NewSubscription;
+
+    #[tokio::test]
+    async fn poll_during_shutdown_answers_without_waiting() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .create_subscription(&NewSubscription {
+                name: "s".into(),
+                filter: Filter::default(),
+                sink: json!({ "type": "stream" }),
+                ttl_secs: None,
+            })
+            .unwrap();
+        let (on, rx_on) = tokio::sync::watch::channel(true);
+        let (closed, rx_closed) = tokio::sync::watch::channel(false);
+        // A dropped sender (still `false`) must not leave the poll rescanning until the deadline.
+        drop(closed);
+        for rx in [rx_on, rx_closed] {
+            let state = ApiState::new(
+                store.clone(),
+                Arc::new(Notify::new()),
+                Secret::new("t"),
+                &Github::default(),
+                "v",
+            )
+            .with_shutdown(rx);
+            let q = PollQuery {
+                after: None,
+                wait: WAIT_MAX_SECS,
+                limit: None,
+            };
+            let call = poll(State(state), Ok(Path("s".into())), Ok(Query(q)));
+            let Json(body) = tokio::time::timeout(Duration::from_secs(2), call)
+                .await
+                .expect("long-poll waited during shutdown")
+                .unwrap();
+            assert_eq!(body, json!({ "events": [], "cursor_seq": 0 }));
+        }
+        drop(on);
+    }
 
     #[test]
     fn scan_waits_for_the_subscription_lock() {
