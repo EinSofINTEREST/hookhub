@@ -1,6 +1,17 @@
-use anyhow::{Result, bail};
+mod secret;
+mod show;
+mod status;
+mod sub;
+mod tail;
+
+use std::future::Future;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::client::Settings;
 use crate::config::{Config, Dirs};
 
 #[derive(Parser, Debug)]
@@ -48,10 +59,16 @@ pub enum Command {
         create: bool,
         #[command(flatten)]
         filter: FilterArgs,
+        /// Subscription lifetime when --create makes it, e.g. 90s, 30m, 2h, 7d
+        #[arg(long, requires = "create")]
+        ttl: Option<String>,
         #[arg(long, value_enum, default_value = "json")]
         format: TailFormat,
         #[arg(long)]
         once: bool,
+        /// Seconds of failed requests before the daemon-unreachable status line
+        #[arg(long, hide = true, default_value_t = 60, value_name = "SECS")]
+        unreachable_after: u64,
     },
 }
 
@@ -114,6 +131,19 @@ pub struct FilterArgs {
     pub no_default_bots: bool,
 }
 
+impl FilterArgs {
+    fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+            && self.resource.is_none()
+            && self.actors.is_empty()
+            && self.exclude_actors.is_empty()
+            && !self.include_self
+            && self.min_association.is_none()
+            && self.allow_bots.is_empty()
+            && !self.no_default_bots
+    }
+}
+
 #[derive(ValueEnum, Clone, Copy, Debug)]
 #[value(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Association {
@@ -162,6 +192,132 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         // Failing loudly keeps unimplemented commands from looking like they succeeded.
-        _ => bail!("not implemented yet"),
+        Command::Daemon { .. } | Command::Dlq(_) => bail!("not implemented yet"),
+        Command::Secret(SecretCommand::New { path }) => secret::new(Path::new(&path)),
+        Command::Sub(SubCommand::Add {
+            name,
+            sink,
+            secret_file,
+            filter,
+            ttl,
+            replace,
+        }) => with_settings(move |s| async move {
+            warn_bots_without_config(&filter, &s);
+            let def = sub::Definition::new(
+                &sink,
+                secret_file.as_deref(),
+                &filter,
+                ttl.as_deref(),
+                &s.config,
+            )?;
+            sub::add(&s, &name, &def, replace).await
+        }),
+        Command::Sub(SubCommand::Ls) => with_settings(|s| async move { sub::ls(&s).await }),
+        Command::Sub(SubCommand::Rm { name }) => {
+            with_settings(move |s| async move { sub::rm(&s, &name).await })
+        }
+        Command::Show { id, raw } => {
+            with_settings(move |s| async move { show::run(&s, &id, raw).await })
+        }
+        Command::Status => with_settings(|s| async move { status::run(&s).await }),
+        Command::Tail {
+            name,
+            create,
+            filter,
+            ttl,
+            format,
+            once,
+            unreachable_after,
+        } => {
+            if !create && !filter.is_empty() {
+                bail!("filter options only apply with --create");
+            }
+            with_settings(move |s| async move {
+                warn_bots_without_config(&filter, &s);
+                let def = match create {
+                    true => Some(sub::Definition::stream(&filter, ttl.as_deref(), &s.config)?),
+                    false => None,
+                };
+                let opts = tail::Options {
+                    format,
+                    once,
+                    unreachable_after: std::time::Duration::from_secs(unreachable_after),
+                };
+                tail::run(&s, &name, def.as_ref(), &opts).await
+            })
+        }
+    }
+}
+
+/// The daemon fills `allowed_bots` from its own config only when the field is absent; once
+/// `--allow-bot` sends it, the CLI's config is the only source of the default bots.
+fn warn_bots_without_config(filter: &FilterArgs, s: &Settings) {
+    if !filter.allow_bots.is_empty() && !filter.no_default_bots && !s.config_found {
+        print_error(
+            "hookhub: warning: no config file found; --allow-bot replaces the daemon's default bot list",
+        );
+    }
+}
+
+/// Writes one line to stderr.
+pub fn print_error(line: &str) {
+    // Nowhere is left to report a failed write to stderr, and it must not change the exit code.
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Writes one line to stdout. `Ok(false)` means the reader is gone (`| head`, Monitor stopped):
+/// a normal end, not an error, so callers stop writing and exit 0.
+pub(crate) fn print_line(line: &str) -> Result<bool> {
+    write_line(&mut std::io::stdout().lock(), line)
+}
+
+fn write_line(w: &mut impl std::io::Write, line: &str) -> Result<bool> {
+    match writeln!(w, "{line}").and_then(|()| w.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(crate::client::Error::Failed(format!("cannot write to stdout: {e}")).into()),
+    }
+}
+
+/// Resolves where the daemon is and runs `f` on a single-threaded runtime.
+fn with_settings<F, Fut>(f: F) -> Result<()>
+where
+    F: FnOnce(Settings) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let settings = Settings::from_env(|k| std::env::var(k))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    rt.block_on(f(settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, ErrorKind, Write};
+
+    use super::write_line;
+
+    struct Failing(ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closed_stdout_ends_quietly_other_write_errors_exit_one() {
+        let mut buf = Vec::new();
+        assert!(write_line(&mut buf, "a").unwrap());
+        assert_eq!(buf, b"a\n");
+        assert!(!write_line(&mut Failing(ErrorKind::BrokenPipe), "a").unwrap());
+        let err = write_line(&mut Failing(ErrorKind::StorageFull), "a").unwrap_err();
+        let typed = err.downcast_ref::<crate::client::Error>().unwrap();
+        assert_eq!(typed.exit_code(), 1);
     }
 }

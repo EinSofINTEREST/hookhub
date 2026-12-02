@@ -36,6 +36,8 @@ impl fmt::Display for Secret {
 #[derive(Debug, Clone)]
 pub struct Dirs {
     pub config_file: PathBuf,
+    /// The config path came from `HOOKHUB_CONFIG`, so a missing file is an error even for the CLI.
+    pub config_explicit: bool,
     pub state_dir: PathBuf,
     pub home: Option<PathBuf>,
 }
@@ -51,6 +53,7 @@ impl Dirs {
                 .with_context(|| format!("cannot resolve {what}: HOME is not set"))?;
             Ok(home.join(rel))
         };
+        let config_explicit = non_empty("HOOKHUB_CONFIG").is_some();
         let config_file = match non_empty("HOOKHUB_CONFIG") {
             Some(p) => PathBuf::from(p),
             None => match non_empty("XDG_CONFIG_HOME") {
@@ -64,6 +67,7 @@ impl Dirs {
         };
         Ok(Dirs {
             config_file,
+            config_explicit,
             state_dir,
             home,
         })
@@ -174,18 +178,54 @@ impl Default for Retention {
 }
 
 impl Config {
-    /// Reads, parses and validates the file at `dirs.config_file`.
+    /// Reads, parses and validates the file at `dirs.config_file`, including the token files.
     pub fn load(dirs: &Dirs) -> Result<Self> {
-        let path = &dirs.config_file;
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("cannot read config file {}", path.display()))?;
-        let config: Config = toml::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("invalid config {}: {}", path.display(), e.message()))?;
+        let config = Self::parse(dirs)?;
         config.validate(dirs)?;
         Ok(config)
     }
 
+    /// For the CLI: `None` when the default config path has no file, and only the format is
+    /// checked. The CLI uses `[api]` alone, so the GitHub token file is the daemon's business; the
+    /// API token is checked when the CLI reads it. An explicit `HOOKHUB_CONFIG` must exist.
+    pub fn load_optional(dirs: &Dirs) -> Result<Option<Self>> {
+        if !dirs.config_explicit
+            && let Err(e) = std::fs::metadata(&dirs.config_file)
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            return Ok(None);
+        }
+        let config = Self::parse(dirs)?;
+        config.validate_format(dirs)?;
+        Ok(Some(config))
+    }
+
+    fn parse(dirs: &Dirs) -> Result<Self> {
+        let path = &dirs.config_file;
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read config file {}", path.display()))?;
+        toml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("invalid config {}: {}", path.display(), e.message()))
+    }
+
+    /// Format checks plus the token files on disk.
     pub fn validate(&self, dirs: &Dirs) -> Result<()> {
+        self.validate_format(dirs)?;
+        // The API token may be absent (the daemon creates it); an explicit GitHub token may not.
+        if let Some(p) = &self.github.token_file {
+            let path = dirs.expand(p).context("github.token_file")?;
+            ensure!(
+                path.exists(),
+                "token file {} does not exist",
+                path.display()
+            );
+            check_token_mode(&path)?;
+        }
+        check_token_mode(&self.api_token_path(dirs)?)
+    }
+
+    /// Everything that does not touch the file system.
+    pub fn validate_format(&self, dirs: &Dirs) -> Result<()> {
         let gh = &self.github;
         ensure!(
             (1..=200).contains(&gh.max_repos),
@@ -234,24 +274,22 @@ impl Config {
             );
         }
 
-        // The API token may be absent (the daemon creates it); an explicit GitHub token may not.
-        let api_token = match &self.api.token_file {
-            Some(p) => dirs.expand(p).context("api.token_file")?,
-            None => dirs.state_dir.join("api-token"),
-        };
         if let Some(p) = &gh.token_file {
-            let path = dirs.expand(p).context("github.token_file")?;
-            ensure!(
-                path.exists(),
-                "token file {} does not exist",
-                path.display()
-            );
-            check_token_mode(&path)?;
+            dirs.expand(p).context("github.token_file")?;
         }
         if let Some(p) = &self.store.path {
             dirs.expand(p).context("store.path")?;
         }
-        check_token_mode(&api_token)
+        self.api_token_path(dirs)?;
+        Ok(())
+    }
+
+    /// `api.token_file` expanded, else `<state_dir>/api-token`.
+    pub fn api_token_path(&self, dirs: &Dirs) -> Result<PathBuf> {
+        match &self.api.token_file {
+            Some(p) => dirs.expand(p).context("api.token_file"),
+            None => Ok(dirs.state_dir.join("api-token")),
+        }
     }
 }
 
@@ -265,7 +303,7 @@ fn valid_repo(s: &str) -> bool {
 }
 
 /// Only type and mode are inspected; the file content is never read. A missing file is fine.
-fn check_token_mode(path: &Path) -> Result<()> {
+pub fn check_token_mode(path: &Path) -> Result<()> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -317,6 +355,7 @@ mod tests {
     fn dirs(tmp: &Tmp) -> Dirs {
         Dirs {
             config_file: tmp.0.join("config.toml"),
+            config_explicit: false,
             state_dir: tmp.0.join("state"),
             home: Some(tmp.0.clone()),
         }
@@ -471,6 +510,21 @@ days = 30
         assert_eq!(Config::load(&d).unwrap().api.port, 8790);
         std::fs::write(&d.config_file, "bogus = 1").unwrap();
         assert!(format!("{:#}", Config::load(&d).unwrap_err()).contains("bogus"));
+        assert!(Config::load_optional(&d).is_err());
+        // The CLI ignores the daemon's token files but not their path format.
+        std::fs::write(&d.config_file, "[github]\ntoken_file = \"/absent\"").unwrap();
+        assert!(Config::load(&d).is_err());
+        assert!(Config::load_optional(&d).is_ok());
+        std::fs::write(&d.config_file, "[github]\ntoken_file = \"~x\"").unwrap();
+        assert!(Config::load_optional(&d).is_err());
+        std::fs::remove_file(&d.config_file).unwrap();
+        assert!(Config::load_optional(&d).unwrap().is_none());
+        let explicit = Dirs {
+            config_explicit: true,
+            ..d.clone()
+        };
+        let err = format!("{:#}", Config::load_optional(&explicit).unwrap_err());
+        assert!(err.contains("cannot read config file"), "{err}");
     }
 
     #[test]
@@ -485,6 +539,7 @@ days = 30
         };
         let d = Dirs::from_env(env(&[("HOME", "/h")])).unwrap();
         assert_eq!(d.config_file, Path::new("/h/.config/hookhub/config.toml"));
+        assert!(!d.config_explicit);
         assert_eq!(d.state_dir, Path::new("/h/.local/state/hookhub"));
         let d =
             Dirs::from_env(env(&[("XDG_CONFIG_HOME", "/c"), ("XDG_STATE_HOME", "/s")])).unwrap();
@@ -496,6 +551,7 @@ days = 30
         ]))
         .unwrap();
         assert_eq!(d.config_file, Path::new("/f.toml"));
+        assert!(d.config_explicit);
         assert!(Dirs::from_env(env(&[])).is_err());
         let d = Dirs::from_env(env(&[("HOME", "/h")])).unwrap();
         assert_eq!(d.expand("~/t").unwrap(), Path::new("/h/t"));
