@@ -111,9 +111,12 @@ fn missing_config_file_exits_two() {
 }
 
 #[test]
-fn unimplemented_commands_exit_two() {
+fn dlq_retry_rejects_a_bad_id_before_contacting_the_daemon() {
     let tmp = Tmp::new();
-    assert_rejected(&tmp.run("", &["dlq", "ls"]), "not implemented yet");
+    assert_rejected(
+        &tmp.run("", &["dlq", "retry", "x"]),
+        "invalid dead letter id 'x'",
+    );
 }
 
 #[test]

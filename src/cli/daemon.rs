@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::api::{self, ApiState, GITHUB_LOGIN_META, InternalError};
 use crate::config::{Config, Dirs, Secret};
+use crate::delivery::webhook::{self, Schedule, Webhooks};
 use crate::source::github::client::{DEFAULT_BASE_URL, GithubClient};
 use crate::source::github::poll::GithubPoller;
 use crate::source::{PollOutcome, PollStatus, PollTarget, Poller, Polling, Source, SourceCtx};
@@ -59,6 +60,8 @@ pub struct DaemonOptions {
     pub lock: Option<File>,
     /// How long open API requests may run after the shutdown signal.
     pub shutdown_grace: Duration,
+    /// Webhook timeout and retry timing (tests only).
+    pub delivery: Schedule,
 }
 
 impl DaemonOptions {
@@ -74,6 +77,7 @@ impl DaemonOptions {
             bound: None,
             lock: None,
             shutdown_grace: SHUTDOWN_GRACE,
+            delivery: Schedule::default(),
         }
     }
 }
@@ -208,9 +212,10 @@ fn lock_instance(state_dir: &Path) -> Result<File> {
 
 /// Runs the daemon until `opts.shutdown` resolves or a task fails.
 ///
-/// Startup order: lock → store → GitHub login into `meta` → API token → API bind → source and
-/// cleanup tasks. Shutdown: the source stops after its current poll, the API finishes open
-/// requests, waiting long-polls answering at once (only the API is cut off after the grace).
+/// Startup order: lock → store → GitHub login into `meta` → API token → API bind → source,
+/// webhook delivery and cleanup tasks. Shutdown: the source stops after its current poll, webhook
+/// workers after their in-flight request, the API finishes open requests, waiting long-polls
+/// answering at once (only the API is cut off after the grace).
 /// Errors after startup are typed to exit 1; startup errors exit 2.
 pub async fn run(opts: DaemonOptions) -> Result<()> {
     let DaemonOptions {
@@ -224,6 +229,7 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
         bound,
         lock,
         shutdown_grace,
+        delivery,
     } = opts;
     let _lock = match lock {
         Some(held) => held,
@@ -263,6 +269,9 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
     )
     .with_shutdown(stop_rx.clone());
+    let lock = state.subscription_lock();
+    let (webhooks, manager) = webhook::new(store.clone(), lock.clone(), notify.clone(), delivery)?;
+    let state = state.with_webhooks(webhooks.clone());
     let bind = SocketAddr::new(config.api.bind, config.api.port);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -316,8 +325,17 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
     );
     tasks.spawn(async move { ("source", source.run(ctx).await) });
 
+    let delivery_stop = stop_rx.clone();
+    tasks.spawn(async move { ("delivery", manager.run(delivery_stop).await) });
+
     let days = config.retention.days;
-    tasks.spawn(async move { ("cleanup", cleanup(store, days, ttl_every, stop_rx).await) });
+    let subs = Subscriptions { lock, webhooks };
+    tasks.spawn(async move {
+        (
+            "cleanup",
+            cleanup(store, subs, days, ttl_every, stop_rx).await,
+        )
+    });
 
     // A task that ends before shutdown is a failure, even with `Ok`: the daemon is incomplete.
     let mut result = Ok(());
@@ -384,10 +402,17 @@ fn task_result(
     }
 }
 
+/// What TTL expiry needs to change subscriptions like the API does.
+struct Subscriptions {
+    lock: Arc<Mutex<()>>,
+    webhooks: Webhooks,
+}
+
 /// TTL expiry every `ttl_every` and retention purge every hour, both also right at startup.
 /// A store error ends the task (and so the daemon): systemd restarts it.
 async fn cleanup(
     store: Arc<Store>,
+    subs: Subscriptions,
     retention_days: u32,
     ttl_every: Duration,
     mut stop: watch::Receiver<bool>,
@@ -400,14 +425,22 @@ async fn cleanup(
     loop {
         tokio::select! {
             _ = ttl.tick() => {
-                let s = store.clone();
-                let names = tokio::task::spawn_blocking(move || s.expire_subscriptions())
-                    .await
-                    .context("store task failed")??;
+                let (s, lock) = (store.clone(), subs.lock.clone());
+                // Under the subscription lock: a webhook worker writing for an expiring
+                // subscription would otherwise hit its deleted row.
+                let names = tokio::task::spawn_blocking(move || {
+                    let _guard = lock
+                        .lock()
+                        .map_err(|_| anyhow!("subscription lock poisoned by an earlier panic"))?;
+                    s.expire_subscriptions()
+                })
+                .await
+                .context("store task failed")??;
                 if names.is_empty() {
                     debug!("no expired subscriptions");
                 } else {
                     info!(subscriptions = ?names, "expired subscriptions deleted");
+                    subs.webhooks.subscriptions_changed();
                 }
             }
             _ = purge.tick() => {

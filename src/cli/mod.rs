@@ -1,4 +1,5 @@
 pub mod daemon;
+mod dlq;
 mod secret;
 mod show;
 mod status;
@@ -195,8 +196,14 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Daemon {
             check_config: false,
         } => daemon::main(),
-        // Failing loudly keeps unimplemented commands from looking like they succeeded.
-        Command::Dlq(_) => bail!("not implemented yet"),
+        Command::Dlq(DlqCommand::Ls { subscription }) => {
+            with_settings(move |s| async move { dlq::ls(&s, subscription.as_deref()).await })
+        }
+        Command::Dlq(DlqCommand::Retry { id, subscription }) => {
+            with_settings(move |s| async move {
+                dlq::retry(&s, id.as_deref(), subscription.as_deref()).await
+            })
+        }
         Command::Secret(SecretCommand::New { path }) => secret::new(Path::new(&path)),
         Command::Sub(SubCommand::Add {
             name,

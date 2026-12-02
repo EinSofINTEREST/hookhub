@@ -72,7 +72,7 @@ pub(super) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let name = path(name)?;
     let s = state.inner.clone();
-    blocking(move || {
+    let deleted = blocking(move || {
         let _guard = s.lock()?;
         if s.store.delete_subscription(&name)? {
             Ok(StatusCode::NO_CONTENT)
@@ -80,7 +80,9 @@ pub(super) async fn delete(
             Err(missing(&name))
         }
     })
-    .await
+    .await?;
+    state.subscriptions_changed();
+    Ok(deleted)
 }
 
 pub(super) async fn put(
@@ -119,7 +121,7 @@ pub(super) async fn put(
         Sink::Stream {} => None,
     };
     let s = state.inner.clone();
-    blocking(move || {
+    let stored = blocking(move || {
         if let Some(f) = &secret_file {
             check_secret_file(FsPath::new(f))?;
         }
@@ -156,7 +158,9 @@ pub(super) async fn put(
             Err(e) => Err(e.into()),
         }
     })
-    .await
+    .await?;
+    state.subscriptions_changed();
+    Ok(stored)
 }
 
 fn existing(store: &Store, name: &str) -> Result<Subscription, ApiError> {

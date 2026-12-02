@@ -208,6 +208,10 @@ impl Client {
         self.send(Method::DELETE, path, None).await
     }
 
+    pub async fn post(&self, path: &str) -> Result<Value, Error> {
+        self.send(Method::POST, path, None).await
+    }
+
     /// Returns the JSON body, or `Null` for an empty one (204).
     async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Error> {
         let mut req = self
