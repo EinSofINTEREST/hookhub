@@ -18,7 +18,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::config::{Github, Secret};
 use crate::store::Store;
@@ -36,6 +36,8 @@ pub const SCAN_LIMIT: usize = 5000;
 pub struct ApiState {
     inner: Arc<Inner>,
     scan_limit: usize,
+    /// Turns `true` when the daemon stops; waiting long-polls then return at once.
+    shutdown: Option<watch::Receiver<bool>>,
 }
 
 struct Inner {
@@ -82,7 +84,21 @@ impl ApiState {
                 subscriptions: Mutex::new(()),
             }),
             scan_limit: SCAN_LIMIT,
+            shutdown: None,
         }
+    }
+
+    /// Long-polls stop waiting and answer with no events once `shutdown` is `true`.
+    pub fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    fn shutting_down(&self) -> bool {
+        // A closed channel can never say `true` any more: treat it as shutdown too.
+        self.shutdown
+            .as_ref()
+            .is_some_and(|s| s.has_changed().is_err() || *s.borrow())
     }
 
     /// Overrides [`SCAN_LIMIT`]; tests use a small value instead of storing thousands of events.
