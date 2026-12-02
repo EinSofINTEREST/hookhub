@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::{Notify, watch};
 
-use crate::store::Store;
 pub use crate::store::{Batch, CommitStats, SeenUpdate};
+use crate::store::{Store, Subscription};
 pub use github::client::RateLevel;
 pub use schedule::{Polling, TargetState, next_interval, rate_limit_pause};
 
@@ -85,6 +85,10 @@ impl SourceCtx {
         self.blocking(move |s, _| s.watched_repos(&repos)).await
     }
 
+    pub async fn subscriptions(&self) -> Result<Vec<Subscription>> {
+        self.blocking(|s, _| s.subscriptions()).await
+    }
+
     pub fn shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown.clone()
     }
@@ -100,6 +104,8 @@ pub trait Source: Send + 'static {
 pub enum PollTarget {
     /// `owner/repo`: the repository-wide list endpoints.
     Repo(String),
+    /// An open pull request of `repo`: its reviews and the check runs of its head.
+    Pr { repo: String, number: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +129,14 @@ pub struct PollOutcome {
     pub skipped: usize,
     /// Endpoints that stopped at the page cap with pages left unread.
     pub truncated: usize,
+    /// Work is in progress on the target (e.g. CI running): keep it at the minimum interval.
+    pub pin_min: bool,
+    /// Upper bound for this target's interval (e.g. a subscription names it).
+    pub cap: Option<Duration>,
+    /// Other targets this poll saw change: poll them now.
+    pub wake: Vec<PollTarget>,
+    /// A partial failure that did not stop the poll; shown as the target's `last_error`.
+    pub warning: Option<String>,
 }
 
 pub trait Poller: Send + Sync + 'static {

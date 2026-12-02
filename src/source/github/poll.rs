@@ -1,30 +1,41 @@
 //! Repository target of the GitHub source: four list endpoints turned into events (design §1, §2, §4).
+//! The PR target lives in `pr.rs`.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::client::{GithubClient, Response};
+use super::pr::subscribed_cap;
 use crate::event::{self, Actor, BODY_LIMIT, NewEvent, truncate_body};
 use crate::source::{
     Batch, PollOutcome, PollStatus, PollTarget, Poller, RateLevel, SeenUpdate, SourceCtx,
 };
 
-const SOURCE: &str = "github";
-const MAX_PAGES: usize = 10;
+pub(super) const SOURCE: &str = "github";
+pub(super) const MAX_PAGES: usize = 10;
 const RUNS_WINDOW_SECS: u64 = 2 * 86_400;
+/// Default age after which the store may purge a seen row (design §8 retention).
+const DEFAULT_SEEN_RETENTION: Duration = Duration::from_secs(30 * 86_400);
 
 /// Polls the repositories of the watched set. All store keys of a repository start with `repo:{o}/{r}:`.
+/// The seen retention must equal the store's real purge period: a longer one lets purged old items out again.
 pub struct GithubPoller {
     client: GithubClient,
     /// Current time in epoch seconds; injectable so tests can pin the runs window.
-    now: fn() -> u64,
-    rate: Option<RateLevel>,
-    skipped: usize,
-    truncated: usize,
+    pub(super) now: fn() -> u64,
+    /// How long the store keeps seen rows; older items may have lost theirs.
+    pub(super) seen_retention: Duration,
+    pub(super) rate: Option<RateLevel>,
+    pub(super) skipped: usize,
+    pub(super) truncated: usize,
+    pub(super) pin_min: bool,
+    pub(super) warning: Option<String>,
+    /// PR targets the repository poll saw change.
+    wake: Vec<PollTarget>,
 }
 
 fn system_now() -> u64 {
@@ -34,7 +45,7 @@ fn system_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-enum Fetched {
+pub(super) enum Fetched {
     Items {
         items: Vec<Value>,
         etag: Option<String>,
@@ -44,7 +55,7 @@ enum Fetched {
 }
 
 /// One GET of a list page.
-enum Page {
+pub(super) enum Page {
     Items {
         items: Vec<Value>,
         etag: Option<String>,
@@ -55,7 +66,7 @@ enum Page {
 }
 
 /// Result of one endpoint: `Ok(true)` = new events stored; `Err(status)` ends the poll.
-type Step = std::result::Result<bool, PollStatus>;
+pub(super) type Step = std::result::Result<bool, PollStatus>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommentKind {
@@ -89,18 +100,33 @@ impl GithubPoller {
         Self::with_clock(client, system_now)
     }
 
+    /// Items older than this may have lost their seen row to retention.
+    pub(super) fn seen_cutoff(&self) -> String {
+        timestamp_at((self.now)().saturating_sub(self.seen_retention.as_secs()))
+    }
+
+    /// The store's seen retention (`retention.days`); defaults to 30 days.
+    pub fn with_seen_retention(mut self, retention: Duration) -> Self {
+        self.seen_retention = retention;
+        self
+    }
+
     pub fn with_clock(client: GithubClient, now: fn() -> u64) -> Self {
         GithubPoller {
             client,
             now,
+            seen_retention: DEFAULT_SEEN_RETENTION,
             rate: None,
             skipped: 0,
             truncated: 0,
+            pin_min: false,
+            warning: None,
+            wake: Vec::new(),
         }
     }
 
     /// GETs one list page; `field` names the array inside an object body.
-    async fn get_page(
+    pub(super) async fn get_page(
         &mut self,
         path: &str,
         etag: Option<&str>,
@@ -140,7 +166,7 @@ impl GithubPoller {
 
     /// GETs `path` and follows `next` up to `max_pages` or until `done(page)`. Only page 1 is conditional.
     /// Stopping at `max_pages > 1` with a next page left counts in `truncated`.
-    async fn fetch(
+    pub(super) async fn fetch(
         &mut self,
         path: String,
         etag: Option<&str>,
@@ -191,6 +217,7 @@ impl GithubPoller {
         let mut hw = cursor_field(&cursor, "hw").filter(|h| is_timestamp(h));
         let etag = cursor_field(&cursor, "etag");
         let ep = format!("/repos/{repo}/{}", kind.endpoint());
+        let cutoff = self.seen_cutoff();
         if baseline {
             // Ascending from the start would walk the whole history; the newest item gives the high-water mark.
             let path = format!("{ep}?sort=updated&direction=desc&per_page=1");
@@ -202,6 +229,7 @@ impl GithubPoller {
         }
         // Kept apart from `hw`, which moves while the items are read.
         let old_hw = if baseline { None } else { hw.clone() };
+        let base = self.baseline_mark(&cursor, baseline.then(|| hw.clone()));
         let since = hw
             .as_deref()
             .map(|h| format!("since={h}&"))
@@ -237,7 +265,13 @@ impl GithubPoller {
                 Some(_) => continue,
                 // Seen rows expire after the retention period; a comment that existed at the last
                 // poll is not new, so it can only have been edited.
-                None if existed_before(c.created_at, old_hw.as_deref()) => {
+                None if existed_before(
+                    c.created_at,
+                    old_hw.as_deref(),
+                    &cutoff,
+                    base.as_deref(),
+                ) =>
+                {
                     if c.updated_at <= c.created_at {
                         batch.seen.push(SeenUpdate {
                             object_key: seen_key,
@@ -257,10 +291,30 @@ impl GithubPoller {
                 batch
                     .events
                     .push(comment_event(repo, kind, &c, number, edited, item));
+                self.wake.push(PollTarget::Pr {
+                    repo: repo.to_owned(),
+                    number,
+                });
             }
         }
-        batch.cursors.push((key, json!({ "etag": etag, "hw": hw })));
+        batch
+            .cursors
+            .push((key, json!({ "etag": etag, "hw": hw, "baseline": base })));
         Ok(Ok(ctx.commit(batch).await?.inserted > 0))
+    }
+
+    /// Time before which every item already existed at the repository baseline. Set once by the
+    /// baseline poll from its high-water mark (`baseline_hw`), or from the local clock when the
+    /// list was empty (clock skew against GitHub is accepted); carried over unchanged afterwards.
+    fn baseline_mark(
+        &self,
+        cursor: &Option<Value>,
+        baseline_hw: Option<Option<String>>,
+    ) -> Option<String> {
+        match baseline_hw {
+            Some(hw) => Some(hw.unwrap_or_else(|| timestamp_at((self.now)()))),
+            None => cursor_field(cursor, "baseline").filter(|b| is_timestamp(b)),
+        }
     }
 
     async fn pulls(&mut self, repo: &str, ctx: &SourceCtx) -> Result<Step> {
@@ -270,6 +324,8 @@ impl GithubPoller {
         let old_hw = cursor_field(&cursor, "hw").filter(|h| is_timestamp(h));
         let etag = cursor_field(&cursor, "etag");
         let old_open = open_pulls(cursor.as_ref())?;
+        let cutoff = self.seen_cutoff();
+        let base = self.baseline_mark(&cursor, None);
         let mut open = old_open.clone();
         let path = format!("/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=50");
         let stop_at = old_hw.clone();
@@ -302,6 +358,13 @@ impl GithubPoller {
             if hw.as_deref().is_none_or(|h| p.updated_at > h) {
                 hw = Some(p.updated_at.to_owned());
             }
+            // Newer than the last poll: a push, a comment or a state change on this PR.
+            if p.snap.state == "open" && old_hw.as_deref().is_some_and(|h| p.updated_at > h) {
+                self.wake.push(PollTarget::Pr {
+                    repo: repo.to_owned(),
+                    number: p.number,
+                });
+            }
             if p.snap.state == "open" {
                 open.insert(p.number, p.snap.head_sha.clone());
             } else {
@@ -311,7 +374,13 @@ impl GithubPoller {
             let prev: Option<PullSnap> = match ctx.seen(&seen_key).await? {
                 Some(s) => Some(serde_json::from_str(&s).context("corrupt pull snapshot")?),
                 // The snapshot expired (retention), but the PR existed at the last poll.
-                None if existed_before(p.created_at, old_hw.as_deref()) => {
+                None if existed_before(
+                    p.created_at,
+                    old_hw.as_deref(),
+                    &cutoff,
+                    base.as_deref(),
+                ) =>
+                {
                     Some(assumed_snapshot(old_open.get(&p.number), &p.snap))
                 }
                 None => None,
@@ -323,15 +392,31 @@ impl GithubPoller {
                 for t in pull_transitions(prev.as_ref(), &p.snap) {
                     batch.events.push(pull_event(repo, &p, t, item));
                 }
+                // Opened after the baseline: its PR target starts without a baseline of its own.
+                // Only an open PR gets a target, whose forget removes the marker again.
+                if prev.is_none() && p.snap.state == "open" {
+                    batch.seen.push(SeenUpdate {
+                        // The trailing ':' lets the PR's forget remove exactly this key.
+                        object_key: format!("repo:{repo}:fresh:{}:", p.number),
+                        version: "1".to_owned(),
+                    });
+                }
             }
             batch.seen.push(SeenUpdate {
                 object_key: seen_key,
                 version: serde_json::to_string(&p.snap)?,
             });
         }
-        batch
-            .cursors
-            .push((key, json!({ "etag": etag, "hw": hw, "open": open })));
+        // Every PR existing at the baseline was updated no later than the newest one listed.
+        let base = if baseline {
+            self.baseline_mark(&cursor, Some(hw.clone()))
+        } else {
+            base
+        };
+        batch.cursors.push((
+            key,
+            json!({ "etag": etag, "hw": hw, "open": open, "baseline": base }),
+        ));
         Ok(Ok(ctx.commit(batch).await?.inserted > 0))
     }
 
@@ -452,33 +537,60 @@ impl Poller for GithubPoller {
         SOURCE
     }
 
+    /// Each watched repository, plus one target per open PR once the repository has a baseline.
     async fn targets(&self, ctx: &SourceCtx) -> Result<Vec<PollTarget>> {
-        Ok(ctx
-            .watched_repos()
-            .await?
-            .into_iter()
-            .map(PollTarget::Repo)
-            .collect())
+        let mut out = Vec::new();
+        for repo in ctx.watched_repos().await? {
+            let pulls = ctx.cursor(&format!("repo:{repo}:pulls")).await?;
+            for number in open_pulls(pulls.as_ref())?.into_keys() {
+                out.push(PollTarget::Pr {
+                    repo: repo.clone(),
+                    number,
+                });
+            }
+            out.push(PollTarget::Repo(repo));
+        }
+        Ok(out)
     }
 
     async fn poll(&mut self, target: &PollTarget, ctx: &SourceCtx) -> Result<PollOutcome> {
-        let PollTarget::Repo(repo) = target;
         self.rate = None;
         self.skipped = 0;
         self.truncated = 0;
-        let status = self.poll_repo(repo, ctx).await?;
+        self.pin_min = false;
+        self.warning = None;
+        self.wake.clear();
+        let status = match target {
+            PollTarget::Repo(repo) => self.poll_repo(repo, ctx).await?,
+            PollTarget::Pr { repo, number } => self.poll_pr(repo, *number, ctx).await?,
+        };
+        let subs = ctx.subscriptions().await?;
+        let resources = subs.iter().filter_map(|s| s.filter.resource.as_deref());
         Ok(PollOutcome {
             status,
             rate: self.rate,
             skipped: self.skipped,
             truncated: self.truncated,
+            pin_min: self.pin_min,
+            cap: subscribed_cap(target, resources),
+            wake: std::mem::take(&mut self.wake),
+            warning: self.warning.take(),
         })
     }
 
     async fn forget(&mut self, target: &PollTarget, ctx: &SourceCtx) -> Result<()> {
-        let PollTarget::Repo(repo) = target;
-        // The trailing ':' keeps `o/r` from matching `o/r2`.
-        ctx.forget(&format!("repo:{repo}:")).await
+        // The trailing ':' keeps `o/r` from matching `o/r2`, and `#1` from matching `#12`.
+        match target {
+            PollTarget::Repo(repo) => {
+                ctx.forget(&format!("repo:{repo}:")).await?;
+                ctx.forget(&format!("pr:{repo}#")).await
+            }
+            PollTarget::Pr { repo, number } => {
+                ctx.forget(&format!("pr:{repo}#{number}:")).await?;
+                // A reopened PR has history from before: its first poll must be a baseline again.
+                ctx.forget(&format!("repo:{repo}:fresh:{number}:")).await
+            }
+        }
     }
 }
 
@@ -486,11 +598,11 @@ fn strip_query(path: &str) -> &str {
     path.split('?').next().unwrap_or_default()
 }
 
-fn cursor_field(cursor: &Option<Value>, field: &str) -> Option<String> {
+pub(super) fn cursor_field(cursor: &Option<Value>, field: &str) -> Option<String> {
     cursor.as_ref()?.get(field)?.as_str().map(str::to_owned)
 }
 
-fn open_pulls(cursor: Option<&Value>) -> Result<BTreeMap<u64, String>> {
+pub(super) fn open_pulls(cursor: Option<&Value>) -> Result<BTreeMap<u64, String>> {
     match cursor.and_then(|c| c.get("open")) {
         Some(v) => serde_json::from_value(v.clone()).context("corrupt open pull list"),
         None => Ok(BTreeMap::new()),
@@ -498,7 +610,7 @@ fn open_pulls(cursor: Option<&Value>) -> Result<BTreeMap<u64, String>> {
 }
 
 /// `owner/repo` with GitHub's name characters only, so it cannot change the request path.
-fn valid_repo(repo: &str) -> bool {
+pub(super) fn valid_repo(repo: &str) -> bool {
     let ok = |s: &str| {
         !s.is_empty()
             && s != "."
@@ -510,7 +622,7 @@ fn valid_repo(repo: &str) -> bool {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, the only form GitHub sends; it also goes into the `since` query unescaped.
-fn is_timestamp(s: &str) -> bool {
+pub(super) fn is_timestamp(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 20
         && b.iter().enumerate().all(|(i, c)| match i {
@@ -532,6 +644,18 @@ fn max_updated(items: &[Value]) -> Option<String> {
         .filter_map(|i| timestamp(&i["updated_at"]))
         .max()
         .map(str::to_owned)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` of an epoch second, comparable as a string with GitHub's timestamps.
+fn timestamp_at(epoch_secs: u64) -> String {
+    let s = epoch_secs % 86_400;
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        ymd(epoch_secs),
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
 }
 
 /// UTC date of an epoch second (civil-from-days).
@@ -557,7 +681,7 @@ fn pr_number(html_url: &str) -> Option<u64> {
 }
 
 /// A missing association would pass `min_association` (null passes), so it is required here.
-fn actor(user: &Value, association: &Value) -> Option<Actor> {
+pub(super) fn actor(user: &Value, association: &Value) -> Option<Actor> {
     Some(Actor {
         login: user["login"].as_str()?.to_owned(),
         r#type: user["type"].as_str()?.to_owned(),
@@ -566,7 +690,7 @@ fn actor(user: &Value, association: &Value) -> Option<Actor> {
 }
 
 /// `key` must be present; `null` is a real "not set", a missing key is a broken item.
-fn present_ts(item: &Value, key: &str) -> Option<Option<String>> {
+pub(super) fn present_ts(item: &Value, key: &str) -> Option<Option<String>> {
     match item.get(key)? {
         Value::Null => Some(None),
         v => timestamp(v).map(|s| Some(s.to_owned())),
@@ -694,10 +818,23 @@ enum Transition {
     Reopened,
 }
 
-/// Created strictly before the previous high-water mark, so it was listed at the last poll.
-/// Strict: a new item in the same second as `hw` must still count as new.
-fn existed_before(created_at: &str, old_hw: Option<&str>) -> bool {
-    old_hw.is_some_and(|h| created_at < h)
+/// Without a seen row, an item counts as existing at the last poll when it was created no later
+/// than the repository baseline (it predates the baseline, so it never got a row), or when it is
+/// older than `cutoff` (now − seen retention, so its row may have expired) and strictly older than
+/// the previous high-water mark (strict: a newcomer in that second is new). A seen row is written
+/// no earlier than `created_at`, so a newer item without one was never handled, even if listed late.
+fn existed_before(
+    created_at: &str,
+    old_hw: Option<&str>,
+    cutoff: &str,
+    baseline: Option<&str>,
+) -> bool {
+    let older_than_hw = old_hw.is_some_and(|h| created_at < h);
+    match baseline {
+        Some(b) => created_at <= b || (created_at < cutoff && older_than_hw),
+        // A cursor from before the baseline mark existed: rather a missed event than a duplicate.
+        None => older_than_hw,
+    }
 }
 
 /// Stand-in for an expired snapshot: open with the remembered head if it was in the open list,
@@ -872,6 +1009,16 @@ fn run_event(repo: &str, r: &Run<'_>, pr: Option<u64>, raw: &Value) -> NewEvent 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_at_formats_like_github() {
+        assert_eq!(timestamp_at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(timestamp_at(1_796_169_600), "2026-12-02T00:00:00Z");
+        assert_eq!(timestamp_at(1_796_169_600 + 86_399), "2026-12-02T23:59:59Z");
+        assert_eq!(timestamp_at(951_868_800 - 1), "2000-02-29T23:59:59Z");
+        assert!(is_timestamp(&timestamp_at(4_107_542_400 + 3_723)));
+        assert_eq!(timestamp_at(4_107_542_400 + 3_723), "2100-03-01T01:02:03Z");
+    }
 
     #[test]
     fn ymd_handles_leap_years_and_boundaries() {

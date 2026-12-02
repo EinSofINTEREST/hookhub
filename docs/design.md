@@ -84,6 +84,7 @@ hookhub 는 변경 감지기다. GitHub 를 폴링해 변경 (코멘트 · 리�
 | `workflow_run.completed` | `GET /repos/{o}/{r}/actions/runs?status=completed&created=>=<오늘-2일>&per_page=100` | 저장소 | ETag (날짜 창이라 하루 동안 URL 고정, S8 확인) | 새 (`id`,`run_attempt`) → completed. PR 연결은 `pull_requests[]`, 비면 `head_sha` ↔ 열린 PR head (S5) |
 | `pull_request_review.submitted` | `GET /repos/{o}/{r}/pulls/{n}/reviews` | PR (열린 PR 전부) | PR 별 ETag | 새 review id (state ≠ PENDING) → submitted |
 | `check_run.completed`, 합성 `checks_completed` | `GET /repos/{o}/{r}/commits/{head_sha}/check-runs?per_page=100` (status 필터 없이 전부) | PR (열린 PR 전부) | head sha 별 ETag | 새로 completed 가 된 check run id → `check_run.completed`. 전체 상태로 `checks_completed` 판정 ([2절](#2-공통-이벤트-스키마)). **fine-grained PAT 로 읽을 수 있는지 [미확인] S10** |
+| 합성 `checks_completed` 의 추가 조건 | `GET /repos/{o}/{r}/actions/runs?head_sha={head_sha}&per_page=100` (check run 이 전부 completed 로 성립했을 때만) | PR (열린 PR 전부) | head sha 별 ETag | 그 head sha 의 workflow run 가운데 `status != completed` 가 있으면 불성립 ([2절](#2-공통-이벤트-스키마)) |
 | 리뷰 스레드 resolved | v1 제외 | — | — | GraphQL 전용, 조건부 요청 없음 |
 
 **적응형 주기** — 주기는 **대상** 마다 둔다: 저장소 대상 (목록 4종을 한 묶음으로) 과 PR 대상 (리뷰 + check run 한 묶음). 엔드포인트마다 두지 않는다 (상태 수만 늘고 신호는 같다).
@@ -153,7 +154,7 @@ hookhub 는 변경 감지기다. GitHub 를 폴링해 변경 (코멘트 · 리�
 - `id`: `hex(sha256(dedup_key))` 앞 32자. **공개 식별자** — 전달 JSON 과 웹훅 `webhook-id` 헤더에 싣는다. 같은 객체 상태는 폴링 · 나중의 push 어느 쪽으로 와도 같은 id.
 - `actor`: 행위자가 사람 · 봇으로 특정되는 이벤트에만 채운다. `type` 은 GitHub `user.type` (`User` · `Bot` · …), `association` 은 응답의 `author_association`. 그 밖은 `null` (아래 표). 구독 필터의 `exclude_actors` · `min_association` · 허용 봇이 이 필드를 쓴다 ([5. 구독 모델과 등록 API](#5-구독-모델과-등록-api)).
 - `summary`: hookhub 가 만든 짧은 문장. **외부 작성 가능 텍스트 (PR 제목 · 본문 · check 출력) 를 넣지 않는다** — 작성자 필터를 통과한 이벤트의 `data.body` 만 외부 텍스트를 싣는다.
-- **actor 가 `null` 인 이벤트의 `data` 에는 저장소 밖 사람이 고르거나 만들 수 있는 문자열을 싣지 않는다** (브랜치 이름 · 워크플로 이름 · login). 이 이벤트들은 작성자 필터를 건너뛰므로, 거기에 실린 텍스트는 외부 작성자 차단을 우회한다. 그래서 `pull_request.closed/merged/reopened` 의 `data` 는 `number` · `head_sha` · `draft`, `workflow_run.completed` 는 `run_id` · `run_attempt` · `conclusion` · `head_sha` · `event` · `workflow_id` 만 담는다. 뺀 값은 `raw` 에 남아 `?raw=true` 로만 조회된다.
+- **actor 가 `null` 인 이벤트의 `data` 에는 저장소 밖 사람이 고르거나 만들 수 있는 문자열을 싣지 않는다** (브랜치 이름 · 워크플로 이름 · login). 이 이벤트들은 작성자 필터를 건너뛰므로, 거기에 실린 텍스트는 외부 작성자 차단을 우회한다. 그래서 `pull_request.closed/merged/reopened` 의 `data` 는 `number` · `head_sha` · `draft`, `workflow_run.completed` 는 `run_id` · `run_attempt` · `conclusion` · `head_sha` · `event` · `workflow_id`, `check_run.completed` 는 `check_run_id` · `conclusion` · `head_sha` · `app_id` 만 담는다. 뺀 값은 `raw` 에 남아 `?raw=true` 로만 조회된다.
 - `data.body` 는 4 KiB 에서 자르고 `body_truncated` 표시. 원본 JSON 은 `events.raw` 에 저장만 하고 전달하지 않는다 (`GET /v1/events/{id|seq}?raw=true` 로만).
 - `resource`: 경로형 — PR 에 연결되면 `github/{o}/{r}/pr/{n}`, 아니면 `github/{o}/{r}`. check run · `checks_completed` 는 PR head sha 로 조회하므로 PR 을 안다. workflow run 은 `pull_requests[]` (pull_request · pull_request_target run 에서만 채워짐, S5) 가 비면 `head_sha` 를 열린 PR head 와 대조한다.
 
@@ -176,9 +177,11 @@ hookhub 는 변경 감지기다. GitHub 를 폴링해 변경 (코멘트 · 리�
 - CI 관련 이벤트의 actor 를 `null` 로 두는 이유: workflow run 의 `actor` 는 보통 푸시한 본인이라 `exclude_actors=@me` 기본값에 걸려 "내 PR 의 CI 완료" 가 사라진다. PR 머지도 같은 이유로 `merged_by` 를 채우지 않는다.
 - **`checks_completed` 정의** — PR 대상 폴링마다 head sha 의 check run 전체를 본다.
   1. "전부" = 그 head sha 에 보고된 check run 전체 (앱 무관). 레거시 commit status 는 v1 에서 보지 않는다.
-  2. 조건: check run ≥ 1 개 **그리고** 전부 `status = completed` **그리고** 같은 조건이 **연속 두 번의 폴링 (간격 ≥ min_secs)** 에서 성립 (워크플로가 시차를 두고 시작할 때 너무 일찍 내지 않도록 — 한계는 S12).
+  2. 조건: check run ≥ 1 개 **그리고** 전부 `status = completed` **그리고** 그 head sha 의 workflow run 이 모두 완료 (`actions/runs?head_sha=` 에 `status != completed` 인 run 이 없다, run 0개도 성립) **그리고** 같은 조건이 **연속 두 번의 폴링** 에서 성립 (워크플로가 시차를 두고 시작할 때 너무 일찍 내지 않도록 — 한계는 S12). 폴링 간격은 강제하지 않는다 — 너무 일찍 나가는 것은 workflow run 완료 조건이 막는다.
   3. 한 번만: dedup_key 에 `max_check_run_id` 가 들어가므로 같은 집합으로는 다시 나지 않는다.
   4. 재실행: 재실행된 job 은 새 check run id 를 만들므로 max id 가 바뀌고, 다시 전부 끝나면 **한 번 더 낸다**. 새 커밋 푸시 (head sha 변경) 도 새 이벤트.
+     - 한계: 새 커밋이 올라오면 이전 head 의 check 는 더 보지 않는다 — 새 head 를 인지하기 전 마지막 폴링 뒤에 끝난 이전 head 의 완료 이벤트는 나가지 않는다.
+     - 한계: 같은 id 의 check run 이 completed 에서 다시 진행 중으로 돌아갔다가 완료되면 (재실행 때 새 id 를 만들지 않는 앱) 이벤트는 다시 나가지 않는다.
   5. `data`: `{ "head_sha", "total", "counts": {"success":7,"failure":1,"skipped":2,…}, "conclusion": "failure" }` — `conclusion` 은 failure · timed_out · cancelled · action_required · startup_failure 가 하나라도 있으면 `failure`, 아니면 `success` (neutral · skipped 는 성공 취급).
 - 수정은 별도 action (`edited`, `updated_at` 이 키에 들어가 수정마다 새 이벤트). 구독자가 kind 로 거른다.
 
@@ -726,7 +729,7 @@ dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqw
 | S9 | axum 기능 이름 | 기본 기능 사용으로 해소 (AgentWiki 선례) | — |
 | S10 | **fine-grained PAT 로 `commits/{sha}/check-runs` 를 읽을 수 있는가** (권한표에 check runs 엔드포인트 없음). 함께: Issues 권한으로 `issues/comments` (PR 코멘트 포함), `GET /user` | **미확인** — U5b 착수 전 실호출 | 안 되면: `check_run.completed` 를 v1 에서 빼고, `checks_completed` 를 **Actions 기준** 으로 만든다 — `GET /repos/{o}/{r}/actions/runs?head_sha={sha}` (Actions 권한) 의 run 이 ≥1 개이고 전부 `completed` 이며 2회 연속 성립. 필요하면 run 별 `GET …/actions/runs/{id}/jobs` 로 job 집계 (`data.counts`). 한계: Actions 밖 앱 (외부 CI · 리뷰 봇) 의 check 는 보이지 않는다. dedup_key 는 `…@{sha}:{max(run_id*1000+run_attempt)}` 꼴로 재실행을 구분 |
 | S11 | Standard Webhooks 명세 (standardwebhooks.com): 헤더 이름 · 서명 입력 `{id}.{timestamp}.{body}` · `v1,` 접두사 · `whsec_` 비밀 · 키 길이 권장 · 여러 서명 공백 구분 · 명세의 테스트 벡터 | **미확인** (요지만 알고 있음) — U8 착수 전 명세 원문 확인 | 명세 벡터를 단위 테스트로 고정. 어긋나면 서명 함수 하나만 수정 |
-| S12 | `needs:` 로 기다리는 job · 지연 시작 워크플로가 시작 전에 check run 으로 (queued) 보이는가 | **미확인** | 안 보이면 `checks_completed` 가 이를 수 있다 — 2회 연속 성립으로 완화. 부족하면 연속 성립 간격을 30초로 늘리거나 `actions/runs?head_sha=` 의 미완료 run 을 추가 조건으로 |
+| S12 | `needs:` 로 기다리는 job · 지연 시작 워크플로가 시작 전에 check run 으로 (queued) 보이는가 | **미확인** | 안 보이면 `checks_completed` 가 이를 수 있다 — 2회 연속 성립으로 완화. 부족하면 연속 성립 간격을 30초로 늘리거나 `actions/runs?head_sha=` 의 미완료 run 을 추가 조건으로 — **workflow run 완료 조건을 더해 이 전제에 기대지 않는다** (2절 `checks_completed` 정의 2번) |
 | S13 | fine-grained PAT 의 저장소 선택 밖 저장소 요청이 404 인가 403 인가 | **미확인** | 둘 다 "token cannot read" 로 같은 처리 — 코드에서 두 상태를 같은 분기로 |
 
 ---

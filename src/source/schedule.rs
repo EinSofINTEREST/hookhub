@@ -15,24 +15,28 @@ const RATE_BACKOFF_CAP: Duration = Duration::from_secs(3600);
 const UNREADABLE_FACTOR: u32 = 5;
 
 /// Next interval after a successful poll. Whole seconds: 10 → 15 → 22 → 33 → … → max.
+/// `changed` (new events, or work in progress) returns to the floor; `cap` lowers the ceiling.
+/// The rate level wins over both: `Slow` keeps its 30 s floor, `Frozen` pins `max`.
 pub fn next_interval(
     current: Duration,
     changed: bool,
     rate: RateLevel,
     min: Duration,
     max: Duration,
+    cap: Option<Duration>,
 ) -> Duration {
     let floor = match rate {
         RateLevel::Normal => min,
         RateLevel::Slow => min.max(SLOW_FLOOR).min(max),
         RateLevel::Frozen => return max,
     };
+    let ceiling = cap.map_or(max, |c| c.min(max)).max(floor);
     let next = if changed {
         floor
     } else {
         Duration::from_secs(current.as_secs() * 3 / 2)
     };
-    next.clamp(floor, max)
+    next.clamp(floor, ceiling)
 }
 
 /// Pause for a rate limit; `streak` = rate limits right before this one.
@@ -156,12 +160,13 @@ impl<P: Poller> Polling<P> {
         });
         match result {
             Ok(o) => {
-                state.last_error = None;
+                state.last_error = o.warning.clone();
                 state.truncated = o.truncated;
                 match o.status {
                     PollStatus::Changed | PollStatus::Unchanged => {
-                        let changed = o.status == PollStatus::Changed;
-                        state.interval = next_interval(state.interval, changed, rate, min, max);
+                        let changed = o.status == PollStatus::Changed || o.pin_min;
+                        state.interval =
+                            next_interval(state.interval, changed, rate, min, max, o.cap);
                         state.due = now + state.interval;
                     }
                     PollStatus::Unreadable => {
@@ -170,6 +175,13 @@ impl<P: Poller> Polling<P> {
                     }
                     // The source-wide pause above holds every target back.
                     PollStatus::RateLimited(_) => state.due = now,
+                }
+                // A target without state yet is picked up as new on the next sync.
+                for t in &o.wake {
+                    if let Some(s) = self.states.get_mut(t) {
+                        s.interval = min;
+                        s.due = now;
+                    }
                 }
                 Some(o)
             }
@@ -258,7 +270,7 @@ mod tests {
         let mut cur = s(10);
         let mut seq = vec![cur.as_secs()];
         for _ in 0..8 {
-            cur = next_interval(cur, false, RateLevel::Normal, s(10), s(120));
+            cur = next_interval(cur, false, RateLevel::Normal, s(10), s(120), None);
             seq.push(cur.as_secs());
         }
         assert_eq!(seq, [10, 15, 22, 33, 49, 73, 109, 120, 120]);
@@ -267,26 +279,49 @@ mod tests {
     #[test]
     fn changed_returns_to_min_and_rate_levels_apply() {
         let n = RateLevel::Normal;
-        assert_eq!(next_interval(s(109), true, n, s(10), s(120)), s(10));
+        assert_eq!(next_interval(s(109), true, n, s(10), s(120), None), s(10));
         assert_eq!(
-            next_interval(s(10), true, RateLevel::Slow, s(10), s(120)),
+            next_interval(s(10), true, RateLevel::Slow, s(10), s(120), None),
             s(30)
         );
         assert_eq!(
-            next_interval(s(10), false, RateLevel::Slow, s(10), s(120)),
+            next_interval(s(10), false, RateLevel::Slow, s(10), s(120), None),
             s(30)
         );
         assert_eq!(
-            next_interval(s(40), false, RateLevel::Slow, s(10), s(120)),
+            next_interval(s(40), false, RateLevel::Slow, s(10), s(120), None),
             s(60)
         );
         // A max below 30s caps the slow floor.
         assert_eq!(
-            next_interval(s(10), true, RateLevel::Slow, s(10), s(20)),
+            next_interval(s(10), true, RateLevel::Slow, s(10), s(20), None),
             s(20)
         );
         assert_eq!(
-            next_interval(s(10), true, RateLevel::Frozen, s(10), s(120)),
+            next_interval(s(10), true, RateLevel::Frozen, s(10), s(120), None),
+            s(120)
+        );
+    }
+
+    #[test]
+    fn cap_lowers_the_ceiling_but_rate_levels_win() {
+        let n = RateLevel::Normal;
+        let cap = Some(s(30));
+        assert_eq!(next_interval(s(22), false, n, s(10), s(120), cap), s(30));
+        assert_eq!(next_interval(s(30), false, n, s(10), s(120), cap), s(30));
+        assert_eq!(next_interval(s(30), true, n, s(10), s(120), cap), s(10));
+        // A cap above max changes nothing; one below the floor is lifted to it.
+        assert_eq!(
+            next_interval(s(109), false, n, s(10), s(120), Some(s(500))),
+            s(120)
+        );
+        assert_eq!(next_interval(s(10), false, n, s(60), s(120), cap), s(60));
+        assert_eq!(
+            next_interval(s(40), false, RateLevel::Slow, s(10), s(120), cap),
+            s(30)
+        );
+        assert_eq!(
+            next_interval(s(10), true, RateLevel::Frozen, s(10), s(120), cap),
             s(120)
         );
     }
@@ -308,6 +343,11 @@ mod tests {
         script: Arc<Mutex<VecDeque<Result<PollStatus, String>>>>,
         polls: Arc<Mutex<Vec<(String, Duration)>>>,
         forgotten: Arc<Mutex<Vec<PollTarget>>>,
+        /// Targets (by name) reported as having work in progress.
+        pinned: Arc<Mutex<Vec<String>>>,
+        cap: Arc<Mutex<Option<Duration>>>,
+        /// Handed out with the next poll of any target, then cleared.
+        wake: Arc<Mutex<Vec<PollTarget>>>,
     }
 
     struct FakePoller {
@@ -316,8 +356,10 @@ mod tests {
     }
 
     fn name(t: &PollTarget) -> String {
-        let PollTarget::Repo(r) = t;
-        r.clone()
+        match t {
+            PollTarget::Repo(r) => r.clone(),
+            PollTarget::Pr { repo, number } => format!("{repo}#{number}"),
+        }
     }
 
     // `b` stays quiet, everything else keeps changing.
@@ -352,6 +394,10 @@ mod tests {
                 rate: None,
                 skipped: 0,
                 truncated: 0,
+                pin_min: self.shared.pinned.lock().unwrap().contains(&name(target)),
+                cap: *self.shared.cap.lock().unwrap(),
+                wake: std::mem::take(&mut *self.shared.wake.lock().unwrap()),
+                warning: None,
             })
         }
 
@@ -487,5 +533,55 @@ mod tests {
         let (mut polling, _shared, ctx, tx) = setup(&[]);
         drop(tx);
         polling.run_until_shutdown(&ctx).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_target_stays_at_min() {
+        let (mut polling, shared, ctx, tx) = setup(&["b"]);
+        shared.pinned.lock().unwrap().push("b".into());
+        let (res, ()) = tokio::join!(polling.run_until_shutdown(&ctx), stop_at(tx, 35));
+        res.unwrap();
+        let at: Vec<u64> = polls(&shared).iter().map(|(_, t)| *t).collect();
+        assert_eq!(at, [0, 10, 20, 30]);
+        let b = polling.target(&PollTarget::Repo("b".into())).unwrap();
+        assert_eq!(b.interval, s(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cap_bounds_a_quiet_target() {
+        let (mut polling, shared, ctx, tx) = setup(&["b"]);
+        *shared.cap.lock().unwrap() = Some(s(30));
+        let (res, ()) = tokio::join!(polling.run_until_shutdown(&ctx), stop_at(tx, 130));
+        res.unwrap();
+        let at: Vec<u64> = polls(&shared).iter().map(|(_, t)| *t).collect();
+        // 15, 22, then capped at 30 instead of 33, 49 …
+        assert_eq!(at, [0, 15, 37, 67, 97, 127]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn woken_target_is_polled_right_away() {
+        let (mut polling, shared, ctx, tx) = setup(&["a", "b"]);
+        let wake = shared.wake.clone();
+        // `b` is quiet and next due at 37; `a`'s poll at 20 reports a change of `b`.
+        let wake_b = async {
+            tokio::time::sleep(s(16)).await;
+            wake.lock().unwrap().push(PollTarget::Repo("b".into()));
+            stop_at(tx, 9).await;
+        };
+        let (res, ()) = tokio::join!(polling.run_until_shutdown(&ctx), wake_b);
+        res.unwrap();
+        let want = [
+            ("a", 0),
+            ("b", 0),
+            ("a", 10),
+            ("b", 15),
+            ("a", 20),
+            ("b", 20),
+        ];
+        let want: Vec<_> = want.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+        assert_eq!(polls(&shared), want);
+        // Woken at min, then grown once by its own quiet poll.
+        let b = polling.target(&PollTarget::Repo("b".into())).unwrap();
+        assert_eq!(b.interval, s(15));
     }
 }
