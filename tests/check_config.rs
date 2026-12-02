@@ -27,8 +27,15 @@ impl Tmp {
     }
 
     fn run_with(&self, config: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_hookhub"))
-            .args(args)
+        let mut c = Command::new(env!("CARGO_BIN_EXE_hookhub"));
+        // Nothing from the developer's shell may point the child at a real daemon or a proxy.
+        for (k, _) in std::env::vars_os() {
+            let k = k.to_string_lossy().into_owned();
+            if k.starts_with("HOOKHUB_") || k.to_ascii_lowercase().ends_with("_proxy") {
+                c.env_remove(k);
+            }
+        }
+        c.args(args)
             .env("HOOKHUB_CONFIG", config)
             .env("HOME", &self.0)
             .env("XDG_STATE_HOME", self.0.join("state"))
@@ -107,11 +114,7 @@ fn missing_config_file_exits_two() {
 fn unimplemented_commands_exit_two() {
     let tmp = Tmp::new();
     assert_rejected(&tmp.run("", &["daemon"]), "not implemented yet");
-    assert_rejected(&tmp.run("", &["status"]), "not implemented yet");
-    assert_rejected(
-        &tmp.run("", &["sub", "add", "x", "--stream"]),
-        "not implemented yet",
-    );
+    assert_rejected(&tmp.run("", &["dlq", "ls"]), "not implemented yet");
 }
 
 const SUB_ADD: &[&str] = &["sub", "add", "x"];
@@ -134,8 +137,9 @@ fn sub_add_sink_flag_combinations() {
         let out = tmp.run("", &[SUB_ADD, &flags].concat());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{flags:?}: {stderr}");
+        // A parsed command gets as far as looking for the API token, which this test never creates.
         assert_eq!(
-            stderr.contains("not implemented yet"),
+            stderr.contains("start 'hookhub daemon' first"),
             parses,
             "{flags:?}: {stderr}"
         );
