@@ -448,6 +448,17 @@ impl Store {
             .optional()?)
     }
 
+    /// Records another failed attempt in place (id kept, `failed_at` now). `false` if it is gone.
+    pub fn update_dead_letter(&self, id: i64, attempts: u32, last_error: &str) -> Result<bool> {
+        Ok(self.conn()?.execute(
+            &format!(
+                "UPDATE dead_letters SET attempts = ?2, last_error = ?3, failed_at = {NOW} \
+                 WHERE id = ?1"
+            ),
+            params![id, attempts, last_error],
+        )? == 1)
+    }
+
     pub fn delete_dead_letter(&self, id: i64) -> Result<bool> {
         Ok(self
             .conn()?
@@ -963,6 +974,17 @@ mod tests {
             store.add_dead_letter(999, 1, 1, "x").is_err(),
             "foreign key"
         );
+        let before = store.dead_letter(d1).unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(store.update_dead_letter(d1, 9, "HTTP 503").unwrap());
+        let after = store.dead_letter(d1).unwrap().unwrap();
+        assert_eq!(
+            (after.id, after.sub_id, after.event_seq, after.attempts),
+            (d1, before.sub_id, before.event_seq, 9)
+        );
+        assert_eq!(after.last_error, "HTTP 503");
+        assert!(after.failed_at > before.failed_at);
+        assert!(!store.update_dead_letter(999, 1, "x").unwrap());
         assert!(store.delete_dead_letter(d1).unwrap());
         assert!(!store.delete_dead_letter(d1).unwrap());
         assert!(store.dead_letter(d1).unwrap().is_none());

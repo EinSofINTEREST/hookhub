@@ -1,5 +1,6 @@
 //! Loopback HTTP API (`/v1`): bearer auth, subscriptions, events and long-poll (design §5, §7).
 
+mod dead_letters;
 mod events;
 mod status;
 mod subscriptions;
@@ -14,13 +15,14 @@ use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::sync::{Notify, watch};
 
 use crate::config::{Github, Secret};
+use crate::delivery::webhook::Webhooks;
 use crate::store::Store;
 
 pub use token::load_or_create_api_token;
@@ -38,6 +40,8 @@ pub struct ApiState {
     scan_limit: usize,
     /// Turns `true` when the daemon stops; waiting long-polls then return at once.
     shutdown: Option<watch::Receiver<bool>>,
+    /// Told about subscription changes and asked for dead letter retries; `None` without delivery.
+    webhooks: Option<Webhooks>,
 }
 
 struct Inner {
@@ -50,7 +54,7 @@ struct Inner {
     version: String,
     /// Serializes subscription changes, acks and scans: the store locks per call only, so a
     /// filter decision and the cursor move it causes would otherwise see different definitions.
-    subscriptions: Mutex<()>,
+    subscriptions: Arc<Mutex<()>>,
 }
 
 impl Inner {
@@ -81,10 +85,28 @@ impl ApiState {
                 allowed_bots: github.allowed_bots.clone(),
                 max_repos: github.max_repos,
                 version: version.into(),
-                subscriptions: Mutex::new(()),
+                subscriptions: Arc::default(),
             }),
             scan_limit: SCAN_LIMIT,
             shutdown: None,
+            webhooks: None,
+        }
+    }
+
+    /// The lock serializing subscription changes, acks and scans; webhook workers share it.
+    pub fn subscription_lock(&self) -> Arc<Mutex<()>> {
+        self.inner.subscriptions.clone()
+    }
+
+    /// Lets subscription changes reach the webhook workers and enables dead letter retries.
+    pub fn with_webhooks(mut self, webhooks: Webhooks) -> Self {
+        self.webhooks = Some(webhooks);
+        self
+    }
+
+    fn subscriptions_changed(&self) {
+        if let Some(w) = &self.webhooks {
+            w.subscriptions_changed();
         }
     }
 
@@ -121,6 +143,9 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/subscriptions/{name}/events", get(events::poll))
         .route("/v1/events/{key}", get(events::get))
+        .route("/v1/dead-letters", get(dead_letters::list))
+        .route("/v1/dead-letters/retry", post(dead_letters::retry_all))
+        .route("/v1/dead-letters/{id}/retry", post(dead_letters::retry))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), auth))

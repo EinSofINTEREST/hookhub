@@ -6,7 +6,7 @@ Design: [docs/design.md](docs/design.md)
 
 ## Status
 
-The daemon polls GitHub and serves the local API; webhook delivery and `dlq` are not implemented yet (`dlq` exits with code 2). Check a configuration without starting anything:
+The daemon polls GitHub, serves the local API and delivers events to webhook subscriptions. Check a configuration without starting anything:
 
 ```sh
 HOOKHUB_CONFIG=./config.toml hookhub daemon --check-config   # exit 0 if valid, 2 otherwise
@@ -25,6 +25,8 @@ hookhub show (ID | SEQ) [--raw]          # pretty JSON
 hookhub status                           # pretty JSON; warns on stderr if the daemon version differs
 hookhub secret new PATH                  # whsec_ secret in a new 0600 file; never overwrites
 hookhub tail NAME [--create [filter options] [--ttl 2h]] [--format json|line] [--once]
+hookhub dlq ls [--sub NAME]
+hookhub dlq retry (ID | --sub NAME)
 ```
 
 Filter options: `--kind GLOB`… `--resource GLOB` `--actor LOGIN`… `--exclude-actor LOGIN`… `--include-self` `--min-association LEVEL` `--allow-bot LOGIN`… `--no-default-bots`. `--ttl` takes `90s`, `30m`, `2h`, `7d` or plain seconds.
@@ -34,6 +36,10 @@ Filter options: `--kind GLOB`… `--resource GLOB` `--actor LOGIN`… `--exclude
 `sub add` and `sub ls` print one line per subscription, tab separated: name, sink type, cursor_seq, ttl_secs, last_used_at, watched repos (comma separated), and `error` if the last delivery failed. A missing value is `-`.
 
 `tail` prints one event per line (`json`: the event object; `line`: `#<seq> <kind> <owner>/<repo>#<n> <actor>(<association>) <review state or check result>: <body>`). It acks an event only after printing it, so a killed `tail` gets the last batch again. If the daemon is unreachable it keeps retrying and, after 60 s, prints one `hookhub-status daemon-unreachable …` line (`{"status":"daemon_unreachable",…}` in json), then `hookhub-status daemon-reachable` when it is back. `--once` prints the backlog, acks it and exits.
+
+A webhook subscription gets every matching event as a `POST` of the event JSON (what `tail --format json` prints), in `seq` order, signed per [Standard Webhooks](https://www.standardwebhooks.com/): headers `webhook-id` (the event `id`, the same on every retry — deduplicate on it), `webhook-timestamp` and `webhook-signature` (`v1,<base64 HMAC-SHA256>` keyed with the secret file, which is read on every attempt). Only 2xx counts as delivered; redirects are not followed. Other 4xx answers (except 408 and 429) move the event to the dead letters at once; anything else is retried after 1 s, 2 s, 4 s … (at most 5 min, or `Retry-After` seconds) for up to 8 attempts, then the event becomes a dead letter and the next one is sent. Delivery is at-least-once. The `seq` order holds for first deliveries only: a dead letter sent again with `dlq retry` arrives after the events that followed it.
+
+`dlq ls` prints one dead letter per line, tab separated: id, subscription, event seq, event id, failed_at, reason. `dlq retry` makes one more attempt per dead letter in the background, one request at a time (a success removes the dead letter, a failure updates it and keeps its id; if the subscription is redefined while the attempt runs, its result is dropped and the dead letter stays as it was, even after a success) and prints how many were queued.
 
 The CLI finds the daemon through `HOOKHUB_API_URL` (loopback `http://` only), else `api.bind`/`api.port` from the configuration (default `http://127.0.0.1:8790`); the token through `HOOKHUB_API_TOKEN_FILE`, else `api.token_file`, else `${XDG_STATE_HOME:-~/.local/state}/hookhub/api-token`. A configuration file is optional for the CLI (but a path given in `HOOKHUB_CONFIG` must exist); the CLI uses only its `[api]` part, so the GitHub token file need not exist. The CLI ignores proxy variables and does not follow redirects.
 

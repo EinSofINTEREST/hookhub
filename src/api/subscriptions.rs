@@ -71,10 +71,11 @@ pub(super) async fn delete(
     name: Result<Path<String>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
     let name = path(name)?;
-    let s = state.inner.clone();
+    // Notified inside the blocking task: it finishes even when the client goes away.
     blocking(move || {
-        let _guard = s.lock()?;
-        if s.store.delete_subscription(&name)? {
+        let _guard = state.inner.lock()?;
+        if state.inner.store.delete_subscription(&name)? {
+            state.subscriptions_changed();
             Ok(StatusCode::NO_CONTENT)
         } else {
             Err(missing(&name))
@@ -118,8 +119,9 @@ pub(super) async fn put(
         Sink::Webhook { secret_file, .. } => Some(secret_file.clone()),
         Sink::Stream {} => None,
     };
-    let s = state.inner.clone();
+    // Notified inside the blocking task: it finishes even when the client goes away.
     blocking(move || {
+        let s = &state.inner;
         if let Some(f) = &secret_file {
             check_secret_file(FsPath::new(f))?;
         }
@@ -145,10 +147,14 @@ pub(super) async fn put(
             let sub = store
                 .replace_subscription(&new)?
                 .ok_or_else(|| missing(&new.name))?;
+            state.subscriptions_changed();
             return Ok((StatusCode::OK, Json(view(&sub))));
         }
         match store.create_subscription(&new) {
-            Ok(sub) => Ok((StatusCode::CREATED, Json(view(&sub)))),
+            Ok(sub) => {
+                state.subscriptions_changed();
+                Ok((StatusCode::CREATED, Json(view(&sub))))
+            }
             Err(e) if is_unique_violation(&e) => Err(ApiError::Conflict(format!(
                 "subscription '{}' was created concurrently",
                 new.name

@@ -363,7 +363,7 @@ fn exit_codes_for_auth_api_and_usage_errors() {
     assert_exit(&env.run(&["sub", "add", "x", "--stream", "--ttl", "2w"]), 2);
     assert_exit(&env.run(&["sub", "rm", "a/b"]), 2);
     assert_exit(&env.run(&["tail", "x", "--kind", "a"]), 2);
-    assert_exit(&env.run(&["dlq", "ls"]), 2);
+    assert_exit(&env.run(&["dlq", "retry", "x"]), 2);
 
     let out = env
         .cmd(&["sub", "ls"])
