@@ -398,7 +398,8 @@ hookhub tail NAME [--create <sub add 의 필터 옵션>] [--format json|line] [-
 - **base64**: 표준 알파벳 + 패딩 인코드 (서명) 와 디코드 (비밀) 를 `src/base64.rs` 에 직접 구현 (약 50줄, RFC 4648 §10 테스트 벡터 + 잘못된 문자 · 길이 거부). `hookhub secret new` 는 `/dev/urandom` 32바이트를 인코드해 `whsec_…` 0600 파일을 만든다.
 - 느린 구독자 격리: 구독마다 독립 태스크.
 - dead letter: `dead_letters` 테이블, API `/v1/dead-letters…` → CLI `dlq`. 재전송 = 행 삭제 후 즉시 1회, 실패 시 다시 기록.
-- 보존: events · dead_letters · seen 30일, 시간당 1회 삭제. 어떤 구독의 `cursor_seq` 보다 큰 이벤트는 지우지 않는다. 성공 이력은 로그만.
+- **필터에 걸러진 이벤트는 ack 없이 지나간다**: webhook 워커와 long-poll 핸들러는 스캔하다가 필터에 맞지 않는 이벤트를 만나면 `cursor_seq` 를 그 seq 까지 전진시킨다 (전달할 것이 없으므로 유실이 아니다). 맞는 이벤트 앞에서 멈추고, 그 이벤트는 2xx · ack 뒤에만 넘어간다. 그래서 맞는 이벤트가 오지 않는 구독도 아래의 보존 삭제를 막지 않는다.
+- 보존: events · dead_letters · seen 30일, 시간당 1회 삭제. 어떤 구독의 `cursor_seq` 보다 큰 이벤트는 지우지 않는다. dead letter 가 가리키는 이벤트도 그 dead letter 가 남아 있는 동안 지우지 않는다 (재전송에 본문이 필요하다). 성공 이력은 로그만.
 
 ### 검토한 대안
 | 안 | 버린 이유 |
@@ -424,7 +425,7 @@ tail 루프:
     for e in resp.events: print(format(e)); stdout.flush()
     after = 마지막으로 출력한 seq (없으면 유지)
 ```
-- 서버: ① `after` 가 있으면 `cursor_seq = max(cursor_seq, after)` 커밋 + `last_used_at = now` ② `seq > cursor_seq && filter` 를 `limit` 만큼 ③ 없으면 `Notify` 또는 `wait` (상한 60초) 까지 대기 후 재조회 (대기 중 DB 를 잡지 않음) ④ 응답.
+- 서버: ① `after` 가 있으면 `cursor_seq = max(cursor_seq, after)` 커밋 + `last_used_at = now` ② `seq > cursor_seq && filter` 를 `limit` 만큼 — 이때 맞는 이벤트가 없으면 스캔한 마지막 seq 까지, 있으면 첫 맞는 이벤트 직전까지 `cursor_seq` 를 전진시킨다 (걸러진 이벤트는 ack 가 필요 없다) ③ 없으면 `Notify` 또는 `wait` (상한 60초) 까지 대기 후 재조회 (대기 중 DB 를 잡지 않음) ④ 응답.
 - **무유실 (at-least-once)**: 커서는 "다음 요청을 보냈다 = 직전 배치를 출력 · flush 했다" 일 때만 전진. Monitor 가 만료로 tail 을 죽이면 마지막 배치는 ack 되지 않아 재무장한 tail 이 다시 받는다 (중복 ≤ 한 배치). 재무장 공백의 이벤트는 DB 에 남는다.
 - 한 구독에 tail 둘은 막지 않는다 (둘 다 받고 커서는 큰 쪽) — 문서에 "구독 하나에 tail 하나".
 - TTL: 요청마다 `last_used_at` 갱신, `wait` 25초 < TTL. 데몬이 1분마다 `last_used_at + ttl_secs < now` 인 구독을 지운다 (감시 집합 재계산).
@@ -671,7 +672,7 @@ dev-dependencies 없음 (가짜 서버는 axum · tokio, 클라이언트는 reqw
 
 **테스트 전략** (`cargo nextest run`, 커버리지 라인 70% 게이트)
 1. 단위: glob · Filter 판정 순서 (exclude → 봇 → association → actors, null actor 규칙, 모르는 association = NONE) · `@me` 치환 · kind/dedup_key/id · PR 상태 diff · `checks_completed` 판정 (0개 · 일부 진행 · 전부 완료 1회 · 2회 연속 성립 · 재실행 max id 변경) · 적응형 주기 계산 (×1.5, 상한 30초, 진행 중 고정, rate 단계) · base64 RFC 4648 벡터 · Standard Webhooks 서명 (명세 예제 벡터, S11) · 설정 거부 (모르는 키 · 범위 · 루프백 아닌 bind · 0644 파일 · token_file+token_command).
-2. store: 임시 DB 로 `commit` 원자성, dedup, 커서 역행 방지, 보존이 밀린 구독 이벤트를 남김, TTL 정리, 감시 집합 계산과 `forget`.
+2. store: 임시 DB 로 `commit` 원자성, dedup, 커서 역행 방지, 보존이 밀린 구독 이벤트를 남김, 필터에 맞지 않는 이벤트만 쌓인 구독은 커서가 전진해 보존을 막지 않음, dead letter 가 가리키는 이벤트는 보존 기간이 지나도 남김, TTL 정리, 감시 집합 계산과 `forget`.
 3. **가짜 GitHub (axum, `tests/common/fake_github.rs`)**: `Arc<Mutex<FakeState>>` 로 저장소별 코멘트 · PR · run · check run 목록을 들고, 응답 본문 해시를 ETag 로 주며 `If-None-Match` 가 같으면 304, 받은 요청 (경로 · 쿼리 · 헤더) 을 기록, rate limit 헤더 · 403 + `retry-after` 를 상태로 주입 (AgentWiki `spawn_fake` 꼴). 시나리오:
    baseline 200 (이벤트 0) → 같은 요청에 `If-None-Match` 가 실리고 304 (이벤트 0, 주기 증가) → 코멘트 추가 → 200 (created 1, 주기 min) → `since` 경계 재수신 (이벤트 0) → 수정 (edited 1) → PR 머지 (merged 1, closed 0) → 외부 작성자 (NONE) 코멘트는 저장되지만 기본 구독에 안 감 → 본인 코멘트는 기본 구독에 안 감 → check run 3개 중 2개 완료 (check_run.completed 2, checks_completed 0) → 3개 완료 두 번 연속 (checks_completed 1) → 재실행 (새 id) 완료 (checks_completed 1 더) → 구독이 새 저장소를 가리킴 (그 저장소 baseline, 이벤트 0) → 구독 삭제 (그 저장소 요청 중단 · 커서 삭제) → 403 + `retry-after` (그 시간 동안 요청 0).
 4. **API** (임시 DB + `127.0.0.1:0` 실제 서버, reqwest): 토큰 없음 · 틀린 토큰 401 JSON; PUT 201 → 같은 정의 200 → 다른 정의 409 → replace 200 (커서 유지) → DELETE 204 → 404; 기본값이 채워진 필터 응답; 모르는 필드 · 모르는 association 400; 저장소를 특정 못 하는 resource 의 warning; `max_repos` 초과 409 `repo_limit`; webhook 구독 events 409.
