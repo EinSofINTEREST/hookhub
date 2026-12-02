@@ -62,6 +62,9 @@ Closes #
 - [ ] PR Title Lint (`[카테고리#이슈번호] 제목`)
 - [ ] Commit Lint (`[카테고리]: 한국어 명사형`)
 - [ ] Linked Issue Check (closing reference)
+- [ ] Format (`make fmt`)
+- [ ] Lint (`make lint`)
+- [ ] Coverage (`make coverage`)
 - [ ] Branch Name Lint (정보성 — 머지 필수 아님)
 
 ## 변경 영향 범위 + 위험도
