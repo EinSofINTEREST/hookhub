@@ -41,7 +41,7 @@ Exit codes: 0 success, 1 daemon error (5xx) or other transport failure, 2 argume
 
 ## Running as a service
 
-`hookhub daemon` runs in the foreground, logs to stderr and stops cleanly on SIGTERM or SIGINT (a running GitHub poll finishes first; waiting long-polls are answered at once with no events, other open requests get up to 10 s to finish); it exits 2 when startup fails and 1 when it fails after startup. Only one daemon runs per state directory (`${XDG_STATE_HOME:-~/.local/state}/hookhub/daemon.lock`); a second one exits with code 2. hookhub does not install a service for you; the steps below are manual.
+`hookhub daemon` runs in the foreground, logs to stderr and stops cleanly on SIGTERM or SIGINT (a running GitHub poll finishes first; waiting long-polls are answered at once with no events, the daemon waits up to 10 s for other open requests and closes whatever is left when the process exits); it exits 2 when startup fails and 1 when it fails after startup. Only one daemon runs per state directory (`${XDG_STATE_HOME:-~/.local/state}/hookhub/daemon.lock`); a second one exits with code 2. hookhub does not install a service for you; the steps below are manual.
 
 ### 1. GitHub token
 
