@@ -265,13 +265,7 @@ impl GithubPoller {
                 Some(_) => continue,
                 // Seen rows expire after the retention period; a comment that existed at the last
                 // poll is not new, so it can only have been edited.
-                None if existed_before(
-                    c.created_at,
-                    old_hw.as_deref(),
-                    &cutoff,
-                    base.as_deref(),
-                ) =>
-                {
+                None if existed_before(c.created_at, old_hw.as_deref(), &cutoff, base.as_ref()) => {
                     if c.updated_at <= c.created_at {
                         batch.seen.push(SeenUpdate {
                             object_key: seen_key,
@@ -297,23 +291,30 @@ impl GithubPoller {
                 });
             }
         }
-        batch
-            .cursors
-            .push((key, json!({ "etag": etag, "hw": hw, "baseline": base })));
+        let mut cursor = json!({ "etag": etag, "hw": hw });
+        BaselineMark::store(&base, &mut cursor);
+        batch.cursors.push((key, cursor));
         Ok(Ok(ctx.commit(batch).await?.inserted > 0))
     }
 
-    /// Time before which every item already existed at the repository baseline. Set once by the
-    /// baseline poll from its high-water mark (`baseline_hw`), or from the local clock when the
-    /// list was empty (clock skew against GitHub is accepted); carried over unchanged afterwards.
+    /// Set once by the baseline poll from its high-water mark (`baseline_hw`), or from the local
+    /// clock when the list was empty (clock skew against GitHub is accepted); carried over
+    /// unchanged afterwards.
     fn baseline_mark(
         &self,
         cursor: &Option<Value>,
         baseline_hw: Option<Option<String>>,
-    ) -> Option<String> {
+    ) -> Option<BaselineMark> {
         match baseline_hw {
-            Some(hw) => Some(hw.unwrap_or_else(|| timestamp_at((self.now)()))),
-            None => cursor_field(cursor, "baseline").filter(|b| is_timestamp(b)),
+            Some(Some(at)) => Some(BaselineMark {
+                at,
+                from_clock: false,
+            }),
+            Some(None) => Some(BaselineMark {
+                at: timestamp_at((self.now)()),
+                from_clock: true,
+            }),
+            None => BaselineMark::load(cursor),
         }
     }
 
@@ -358,8 +359,13 @@ impl GithubPoller {
             if hw.as_deref().is_none_or(|h| p.updated_at > h) {
                 hw = Some(p.updated_at.to_owned());
             }
-            // Newer than the last poll: a push, a comment or a state change on this PR.
-            if p.snap.state == "open" && old_hw.as_deref().is_some_and(|h| p.updated_at > h) {
+            // Newer than the last poll (a push, a comment, a state change), or a new head within the
+            // same second.
+            let moved = old_open
+                .get(&p.number)
+                .is_some_and(|h| *h != p.snap.head_sha);
+            let newer = old_hw.as_deref().is_some_and(|h| p.updated_at > h);
+            if p.snap.state == "open" && (newer || moved) {
                 self.wake.push(PollTarget::Pr {
                     repo: repo.to_owned(),
                     number: p.number,
@@ -374,13 +380,7 @@ impl GithubPoller {
             let prev: Option<PullSnap> = match ctx.seen(&seen_key).await? {
                 Some(s) => Some(serde_json::from_str(&s).context("corrupt pull snapshot")?),
                 // The snapshot expired (retention), but the PR existed at the last poll.
-                None if existed_before(
-                    p.created_at,
-                    old_hw.as_deref(),
-                    &cutoff,
-                    base.as_deref(),
-                ) =>
-                {
+                None if existed_before(p.created_at, old_hw.as_deref(), &cutoff, base.as_ref()) => {
                     Some(assumed_snapshot(old_open.get(&p.number), &p.snap))
                 }
                 None => None,
@@ -413,10 +413,9 @@ impl GithubPoller {
         } else {
             base
         };
-        batch.cursors.push((
-            key,
-            json!({ "etag": etag, "hw": hw, "open": open, "baseline": base }),
-        ));
+        let mut cursor = json!({ "etag": etag, "hw": hw, "open": open });
+        BaselineMark::store(&base, &mut cursor);
+        batch.cursors.push((key, cursor));
         Ok(Ok(ctx.commit(batch).await?.inserted > 0))
     }
 
@@ -537,20 +536,32 @@ impl Poller for GithubPoller {
         SOURCE
     }
 
-    /// Each watched repository, plus one target per open PR once the repository has a baseline.
-    async fn targets(&self, ctx: &SourceCtx) -> Result<Vec<PollTarget>> {
-        let mut out = Vec::new();
+    /// Each watched repository, plus one target per open PR once the repository has a baseline;
+    /// a target an active subscription names is capped at `SUBSCRIBED_CAP`.
+    async fn targets(&self, ctx: &SourceCtx) -> Result<Vec<(PollTarget, Option<Duration>)>> {
+        let mut targets = Vec::new();
         for repo in ctx.watched_repos().await? {
             let pulls = ctx.cursor(&format!("repo:{repo}:pulls")).await?;
             for number in open_pulls(pulls.as_ref())?.into_keys() {
-                out.push(PollTarget::Pr {
+                targets.push(PollTarget::Pr {
                     repo: repo.clone(),
                     number,
                 });
             }
-            out.push(PollTarget::Repo(repo));
+            targets.push(PollTarget::Repo(repo));
         }
-        Ok(out)
+        let subs = ctx.subscriptions().await?;
+        let resources: Vec<&str> = subs
+            .iter()
+            .filter_map(|s| s.filter.resource.as_deref())
+            .collect();
+        Ok(targets
+            .into_iter()
+            .map(|t| {
+                let cap = subscribed_cap(&t, resources.iter().copied());
+                (t, cap)
+            })
+            .collect())
     }
 
     async fn poll(&mut self, target: &PollTarget, ctx: &SourceCtx) -> Result<PollOutcome> {
@@ -564,15 +575,14 @@ impl Poller for GithubPoller {
             PollTarget::Repo(repo) => self.poll_repo(repo, ctx).await?,
             PollTarget::Pr { repo, number } => self.poll_pr(repo, *number, ctx).await?,
         };
-        let subs = ctx.subscriptions().await?;
-        let resources = subs.iter().filter_map(|s| s.filter.resource.as_deref());
+        // The cap comes with the target list, so no store read here can hide this poll's status.
         Ok(PollOutcome {
             status,
             rate: self.rate,
             skipped: self.skipped,
             truncated: self.truncated,
             pin_min: self.pin_min,
-            cap: subscribed_cap(target, resources),
+            cap: None,
             wake: std::mem::take(&mut self.wake),
             warning: self.warning.take(),
         })
@@ -818,6 +828,38 @@ enum Transition {
     Reopened,
 }
 
+/// Time before which every item already existed at the repository baseline.
+#[derive(Debug, Clone, PartialEq)]
+struct BaselineMark {
+    at: String,
+    /// Taken from the clock because the list was empty, so an item of that very second is new;
+    /// otherwise `at` is an item's own time and that item was in the baseline.
+    from_clock: bool,
+}
+
+impl BaselineMark {
+    fn covers(&self, created_at: &str) -> bool {
+        if self.from_clock {
+            created_at < self.at.as_str()
+        } else {
+            created_at <= self.at.as_str()
+        }
+    }
+
+    fn load(cursor: &Option<Value>) -> Option<Self> {
+        let at = cursor_field(cursor, "baseline").filter(|b| is_timestamp(b))?;
+        let from_clock = cursor.as_ref()?.get("baseline_empty") == Some(&Value::Bool(true));
+        Some(BaselineMark { at, from_clock })
+    }
+
+    fn store(mark: &Option<Self>, cursor: &mut Value) {
+        if let Some(m) = mark {
+            cursor["baseline"] = json!(m.at);
+            cursor["baseline_empty"] = json!(m.from_clock);
+        }
+    }
+}
+
 /// Without a seen row, an item counts as existing at the last poll when it was created no later
 /// than the repository baseline (it predates the baseline, so it never got a row), or when it is
 /// older than `cutoff` (now − seen retention, so its row may have expired) and strictly older than
@@ -827,11 +869,11 @@ fn existed_before(
     created_at: &str,
     old_hw: Option<&str>,
     cutoff: &str,
-    baseline: Option<&str>,
+    baseline: Option<&BaselineMark>,
 ) -> bool {
     let older_than_hw = old_hw.is_some_and(|h| created_at < h);
     match baseline {
-        Some(b) => created_at <= b || (created_at < cutoff && older_than_hw),
+        Some(b) => b.covers(created_at) || (created_at < cutoff && older_than_hw),
         // A cursor from before the baseline mark existed: rather a missed event than a duplicate.
         None => older_than_hw,
     }

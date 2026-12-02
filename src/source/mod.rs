@@ -131,7 +131,7 @@ pub struct PollOutcome {
     pub truncated: usize,
     /// Work is in progress on the target (e.g. CI running): keep it at the minimum interval.
     pub pin_min: bool,
-    /// Upper bound for this target's interval (e.g. a subscription names it).
+    /// Upper bound for this target's interval, on top of the cap from `Poller::targets`.
     pub cap: Option<Duration>,
     /// Other targets this poll saw change: poll them now.
     pub wake: Vec<PollTarget>,
@@ -141,8 +141,12 @@ pub struct PollOutcome {
 
 pub trait Poller: Send + Sync + 'static {
     fn id(&self) -> &str;
-    /// Targets to poll now, derived from the watched set.
-    fn targets(&self, ctx: &SourceCtx) -> impl Future<Output = Result<Vec<PollTarget>>> + Send;
+    /// Targets to poll now, derived from the watched set, each with its current interval cap
+    /// (e.g. a subscription names it). Called on every scheduler tick.
+    fn targets(
+        &self,
+        ctx: &SourceCtx,
+    ) -> impl Future<Output = Result<Vec<(PollTarget, Option<Duration>)>>> + Send;
     fn poll(
         &mut self,
         target: &PollTarget,

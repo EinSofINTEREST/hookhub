@@ -60,6 +60,8 @@ pub struct TargetState {
     pub last_error: Option<String>,
     /// `truncated` of the last successful poll only (not cumulative; a later 304 resets it to 0).
     pub truncated: usize,
+    /// Interval cap from the last target sync.
+    pub cap: Option<Duration>,
 }
 
 pub struct Polling<P: Poller> {
@@ -109,17 +111,31 @@ impl<P: Poller> Polling<P> {
         self.last_error.as_deref()
     }
 
-    /// Re-reads the target list: new targets are due now, departed ones are forgotten.
+    /// Re-reads the target list: new targets are due now, departed ones are forgotten, and a
+    /// capped target is pulled within its cap (e.g. a subscription was just created).
     pub async fn sync_targets(&mut self, ctx: &SourceCtx) -> Result<()> {
-        self.active = self.poller.targets(ctx).await?.into_iter().collect();
+        let listed = self.poller.targets(ctx).await?;
         let now = Instant::now();
-        for t in &self.active {
-            self.states.entry(t.clone()).or_insert(TargetState {
+        self.active = listed.iter().map(|(t, _)| t.clone()).collect();
+        for (t, cap) in listed {
+            let state = self.states.entry(t).or_insert(TargetState {
                 interval: self.min,
                 due: now,
                 last_error: None,
                 truncated: 0,
+                cap: None,
             });
+            state.cap = cap;
+            // Rate protection wins; an unreadable target's long pause (beyond `max`) is kept.
+            if let Some(cap) = cap
+                && self.rate != RateLevel::Frozen
+                && state.due <= now + self.max
+            {
+                // At most `cap` after the last poll (`due - interval`), never in the past.
+                let last = state.due.checked_sub(state.interval).unwrap_or(now);
+                state.due = state.due.min((last + cap).max(now));
+                state.interval = state.interval.min(cap);
+            }
         }
         let gone: Vec<PollTarget> = self
             .states
@@ -157,6 +173,7 @@ impl<P: Poller> Polling<P> {
             due: now,
             last_error: None,
             truncated: 0,
+            cap: None,
         });
         match result {
             Ok(o) => {
@@ -165,8 +182,12 @@ impl<P: Poller> Polling<P> {
                 match o.status {
                     PollStatus::Changed | PollStatus::Unchanged => {
                         let changed = o.status == PollStatus::Changed || o.pin_min;
+                        let cap = match (o.cap, state.cap) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
                         state.interval =
-                            next_interval(state.interval, changed, rate, min, max, o.cap);
+                            next_interval(state.interval, changed, rate, min, max, cap);
                         state.due = now + state.interval;
                     }
                     PollStatus::Unreadable => {
@@ -176,8 +197,9 @@ impl<P: Poller> Polling<P> {
                     // The source-wide pause above holds every target back.
                     PollStatus::RateLimited(_) => state.due = now,
                 }
-                // A target without state yet is picked up as new on the next sync.
-                for t in &o.wake {
+                // A target without state yet is picked up as new on the next sync. Frozen: every
+                // target keeps its own (max) schedule.
+                for t in o.wake.iter().filter(|_| rate != RateLevel::Frozen) {
                     if let Some(s) = self.states.get_mut(t) {
                         s.interval = min;
                         s.due = now;
@@ -345,7 +367,10 @@ mod tests {
         forgotten: Arc<Mutex<Vec<PollTarget>>>,
         /// Targets (by name) reported as having work in progress.
         pinned: Arc<Mutex<Vec<String>>>,
+        /// Cap every target gets from `targets`.
         cap: Arc<Mutex<Option<Duration>>>,
+        /// Rate level every poll reports.
+        rate: Arc<Mutex<Option<RateLevel>>>,
         /// Handed out with the next poll of any target, then cleared.
         wake: Arc<Mutex<Vec<PollTarget>>>,
     }
@@ -376,8 +401,10 @@ mod tests {
             "fake"
         }
 
-        async fn targets(&self, _ctx: &SourceCtx) -> Result<Vec<PollTarget>> {
-            Ok(self.shared.targets.lock().unwrap().clone())
+        async fn targets(&self, _ctx: &SourceCtx) -> Result<Vec<(PollTarget, Option<Duration>)>> {
+            let cap = *self.shared.cap.lock().unwrap();
+            let targets = self.shared.targets.lock().unwrap().clone();
+            Ok(targets.into_iter().map(|t| (t, cap)).collect())
         }
 
         async fn poll(&mut self, target: &PollTarget, _ctx: &SourceCtx) -> Result<PollOutcome> {
@@ -391,11 +418,11 @@ mod tests {
             };
             Ok(PollOutcome {
                 status,
-                rate: None,
+                rate: *self.shared.rate.lock().unwrap(),
                 skipped: 0,
                 truncated: 0,
                 pin_min: self.shared.pinned.lock().unwrap().contains(&name(target)),
-                cap: *self.shared.cap.lock().unwrap(),
+                cap: None,
                 wake: std::mem::take(&mut *self.shared.wake.lock().unwrap()),
                 warning: None,
             })
@@ -583,5 +610,54 @@ mod tests {
         // Woken at min, then grown once by its own quiet poll.
         let b = polling.target(&PollTarget::Repo("b".into())).unwrap();
         assert_eq!(b.interval, s(15));
+    }
+
+    fn times(shared: &Shared) -> Vec<u64> {
+        polls(shared).iter().map(|(_, t)| *t).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_cap_pulls_a_far_scheduled_target_in() {
+        let (mut polling, shared, ctx, tx) = setup(&["b"]);
+        let cap = shared.cap.clone();
+        // `b` is quiet: polled at 0, 15, 37, 70, 119, next due at 192.
+        let subscribe = async {
+            tokio::time::sleep(s(125)).await;
+            *cap.lock().unwrap() = Some(s(30));
+            stop_at(tx, 60).await;
+        };
+        let (res, ()) = tokio::join!(polling.run_until_shutdown(&ctx), subscribe);
+        res.unwrap();
+        let at = times(&shared);
+        assert_eq!(&at[..5], [0, 15, 37, 70, 119]);
+        assert_eq!(at[5], 149, "30 s after the last poll, {at:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frozen_rate_neither_pulls_in_nor_wakes() {
+        let (mut polling, shared, ctx, tx) = setup(&["b"]);
+        *shared.rate.lock().unwrap() = Some(RateLevel::Frozen);
+        let cap = shared.cap.clone();
+        let subscribe = async {
+            tokio::time::sleep(s(130)).await;
+            *cap.lock().unwrap() = Some(s(30));
+            stop_at(tx, 70).await;
+        };
+        let (res, ()) = tokio::join!(polling.run_until_shutdown(&ctx), subscribe);
+        res.unwrap();
+        assert_eq!(times(&shared), [0, 120], "frozen keeps max");
+
+        let (mut polling, shared, ctx, _tx) = setup(&["a", "b"]);
+        *shared.rate.lock().unwrap() = Some(RateLevel::Frozen);
+        polling.sync_targets(&ctx).await.unwrap();
+        let b = PollTarget::Repo("b".into());
+        polling.poll_now(&b, &ctx).await.unwrap();
+        let due = polling.target(&b).unwrap().due;
+        shared.wake.lock().unwrap().push(b.clone());
+        polling
+            .poll_now(&PollTarget::Repo("a".into()), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(polling.target(&b).unwrap().due, due, "no wake while frozen");
     }
 }

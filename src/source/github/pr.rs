@@ -145,7 +145,8 @@ fn check_event(
 ) -> NewEvent {
     // Actor-less: no check name, app slug or output — a fork's workflow file picks those.
     NewEvent {
-        dedup_key: format!("github:check_run:{}", c.id),
+        // Per PR: two open PRs with the same head see the same check run, and each needs its event.
+        dedup_key: format!("github:check_run:{repo}#{n}:{}", c.id),
         source: SOURCE.to_owned(),
         kind: event::CHECK_RUN_COMPLETED.to_owned(),
         resource: format!("github/{repo}/pr/{n}"),
@@ -300,7 +301,7 @@ fn checks_completed_event(repo: &str, n: u64, head: &str, s: &ChecksState) -> Ne
     let conclusion = if failed { "failure" } else { "success" };
     let success = s.counts.get("success").copied().unwrap_or(0);
     NewEvent {
-        dedup_key: format!("github:checks_completed:{repo}@{head}:{}", s.max_id),
+        dedup_key: format!("github:checks_completed:{repo}#{n}@{head}:{}", s.max_id),
         source: SOURCE.to_owned(),
         kind: event::CHECKS_COMPLETED.to_owned(),
         resource: format!("github/{repo}/pr/{n}"),
@@ -439,7 +440,10 @@ impl GithubPoller {
                 ..ChecksCursor::default()
             };
         }
-        let path = format!("/repos/{repo}/commits/{head}/check-runs?per_page={PER_PAGE}");
+        // `latest` (GitHub's default, spelled out) drops runs a re-run replaced, so a passing re-run
+        // makes the conclusion a success.
+        let path =
+            format!("/repos/{repo}/commits/{head}/check-runs?filter=latest&per_page={PER_PAGE}");
         let mut batch = Batch::default();
         match self
             .get_page(&path, c.etag.as_deref(), Some("check_runs"))
@@ -490,10 +494,20 @@ impl GithubPoller {
             // Reviews are already stored; only the checks half of this target is blind.
             Page::Stop(PollStatus::Unreadable) => {
                 self.warning = Some(CHECKS_UNREADABLE.to_owned());
+                // Not confirmed this time: the two polls in a row start over.
+                if c.first_met.take().is_some() {
+                    batch.cursors.push((key, serde_json::to_value(&c)?));
+                    ctx.commit(batch).await?;
+                }
                 return Ok(Ok(false));
             }
             Page::Stop(s) => return Ok(Err(s)),
         }
+        // The check observations stand on their own: a failing runs lookup must not drop them.
+        batch.cursors.push((key.clone(), serde_json::to_value(&c)?));
+        let mut changed = ctx.commit(batch).await?.inserted > 0;
+
+        let mut batch = Batch::default();
         let mut met = c.state.done;
         let mut runs_running = false;
         // Workflow runs are read only when the check runs alone are complete, to save requests.
@@ -514,7 +528,8 @@ impl GithubPoller {
                 .push(checks_completed_event(repo, n, head, &c.state));
         }
         batch.cursors.push((key, serde_json::to_value(&c)?));
-        Ok(Ok(ctx.commit(batch).await?.inserted > 0))
+        changed |= ctx.commit(batch).await?.inserted > 0;
+        Ok(Ok(changed))
     }
 
     /// State of `head`'s workflow runs (S12: a workflow whose jobs have no check run yet still
@@ -548,13 +563,14 @@ impl GithubPoller {
                         }
                     }
                 }
-                // shortcut: only the first 100 runs are read; a longer list is never "done".
-                let state = if next.is_some() {
+                // shortcut: only the first 100 runs are read; a longer list is never "done", but a
+                // run seen in progress on page 1 is progress all the same.
+                if next.is_some() {
                     self.truncated += 1;
-                    RunsState::Unknown
-                } else if running {
+                }
+                let state = if running {
                     RunsState::Running
-                } else if broken {
+                } else if broken || next.is_some() {
                     RunsState::Unknown
                 } else {
                     RunsState::Done
@@ -689,7 +705,10 @@ mod tests {
             e.summary,
             "checks on o/r#7 completed: success (2/4 success)"
         );
-        assert_eq!(e.dedup_key, format!("github:checks_completed:o/r@{SHA}:4"));
+        assert_eq!(
+            e.dedup_key,
+            format!("github:checks_completed:o/r#7@{SHA}:4")
+        );
         assert_eq!(
             e.url.as_deref(),
             Some("https://github.com/o/r/pull/7/checks")
@@ -714,7 +733,7 @@ mod tests {
         let (conclusion, at) = c.done.clone().unwrap();
         let e = check_event("o/r", 7, SHA, &c, (conclusion, &at), &item);
         assert_eq!(e.kind, event::CHECK_RUN_COMPLETED);
-        assert_eq!(e.dedup_key, "github:check_run:9");
+        assert_eq!(e.dedup_key, "github:check_run:o/r#7:9");
         assert_eq!(e.resource, "github/o/r/pr/7");
         assert_eq!(e.actor, None);
         assert_eq!(e.summary, "check run 9 on o/r#7 completed: success");

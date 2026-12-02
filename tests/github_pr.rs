@@ -542,14 +542,30 @@ async fn subscriptions_cap_and_repository_changes_wake() {
     set_reviews(&e.fake, "o/r", 7, json!([]));
     e.fake.set_check_runs("o/r", &head, checks(vec![]));
     e.baseline().await;
-    e.subscribe("pr7", "github/o/r/pr/7");
-    for _ in 0..6 {
+    for _ in 0..7 {
         e.poll(&pr(7)).await;
         e.poll(&repo()).await;
     }
-    assert_eq!(e.interval(&pr(7)), secs(30), "the subscribed PR is capped");
+    assert_eq!(e.interval(&pr(7)), secs(120));
+    let due = e.polling.target(&pr(7)).unwrap().due;
+    // The cap reaches the already scheduled poll at the next target sync.
+    e.subscribe("pr7", "github/o/r/pr/7");
+    e.polling.sync_targets(&e.ctx).await.unwrap();
+    let st = e.polling.target(&pr(7)).unwrap();
+    assert_eq!(st.interval, secs(30));
+    assert_eq!(st.due, due - secs(90), "30 s after the last poll");
+    for _ in 0..3 {
+        e.poll(&pr(7)).await;
+        e.poll(&repo()).await;
+    }
+    assert_eq!(
+        e.interval(&pr(7)),
+        secs(30),
+        "the subscribed PR stays capped"
+    );
     assert_eq!(e.interval(&repo()), secs(120), "the repository is not");
     e.subscribe("repo", "github/o/r/**");
+    e.polling.sync_targets(&e.ctx).await.unwrap();
     e.poll(&repo()).await;
     assert_eq!(e.interval(&repo()), secs(30));
 
@@ -907,4 +923,145 @@ async fn fresh_marker_of_pull_1_is_not_a_prefix_of_12() {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn two_pulls_on_one_head_each_get_their_check_events() {
+    let mut e = env(&["o/r"]).await;
+    let head = sha('a');
+    e.repo_with(json!([
+        pull(7, "open", T1, &head),
+        pull(8, "open", T1, &head)
+    ]));
+    for n in [7, 8] {
+        set_reviews(&e.fake, "o/r", n, json!([]));
+    }
+    e.fake.set_check_runs("o/r", &head, checks(vec![]));
+    set_head_runs(&e.fake, "o/r", &head, runs(vec![]));
+    e.baseline().await;
+    for n in [7, 8] {
+        e.poll(&pr(n)).await;
+    }
+    e.fake
+        .set_check_runs("o/r", &head, checks(vec![check_at(10, T3)]));
+    for _ in 0..2 {
+        for n in [7, 8] {
+            e.poll(&pr(n)).await;
+        }
+    }
+    for kind in [event::CHECK_RUN_COMPLETED, event::CHECKS_COMPLETED] {
+        let mut res: Vec<String> = e
+            .events()
+            .into_iter()
+            .filter(|ev| ev.kind == kind)
+            .map(|ev| ev.resource)
+            .collect();
+        res.sort();
+        assert_eq!(res, ["github/o/r/pr/7", "github/o/r/pr/8"], "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn failing_runs_lookup_keeps_the_check_events() {
+    let mut e = env(&["o/r"]).await;
+    let head = sha('a');
+    e.repo_with(json!([pull(7, "open", T1, &head)]));
+    set_reviews(&e.fake, "o/r", 7, json!([]));
+    e.fake.set_check_runs("o/r", &head, checks(vec![]));
+    set_head_runs(&e.fake, "o/r", &head, runs(vec![]));
+    e.baseline().await;
+    e.poll(&pr(7)).await;
+    // The last check finishes; the runs lookup right after it fails with a 500.
+    let done = checks(vec![check_at(10, T3)]);
+    e.fake.inject_with_body(1, 200, &[], json!([]));
+    e.fake.inject_with_body(1, 200, &[], done.clone());
+    e.fake.inject(1, 500, &[]);
+    assert!(e.polling.poll_now(&pr(7), &e.ctx).await.is_none());
+    assert_eq!(
+        e.count(event::CHECK_RUN_COMPLETED),
+        1,
+        "stored before the runs lookup"
+    );
+    assert_eq!(e.count(event::CHECKS_COMPLETED), 0);
+    e.fake.set_check_runs("o/r", &head, done);
+    e.poll(&pr(7)).await;
+    assert_eq!(e.count(event::CHECKS_COMPLETED), 0, "first time met");
+    e.poll(&pr(7)).await;
+    assert_eq!(e.count(event::CHECKS_COMPLETED), 1);
+    assert_eq!(e.count(event::CHECK_RUN_COMPLETED), 1);
+}
+
+#[tokio::test]
+async fn unconfirmed_poll_restarts_the_two_poll_count() {
+    let mut e = env(&["o/r"]).await;
+    let head = sha('a');
+    e.repo_with(json!([pull(7, "open", T1, &head)]));
+    set_reviews(&e.fake, "o/r", 7, json!([]));
+    e.fake.set_check_runs("o/r", &head, checks(vec![]));
+    set_head_runs(&e.fake, "o/r", &head, runs(vec![]));
+    e.baseline().await;
+    e.poll(&pr(7)).await;
+    let done = checks(vec![check_at(10, T3)]);
+    e.fake.set_check_runs("o/r", &head, done.clone());
+    e.poll(&pr(7)).await;
+    assert_eq!(e.count(event::CHECKS_COMPLETED), 0, "first time met");
+    // Check runs unreadable for one poll.
+    let path = format!("/repos/o/r/commits/{head}/check-runs");
+    e.fake.state.lock().unwrap().routes.remove(&path);
+    let o = e.poll(&pr(7)).await;
+    assert!(o.warning.is_some());
+    assert!(e.cursor("pr:o/r#7:checks").unwrap()["first_met"].is_null());
+    e.fake.set_check_runs("o/r", &head, done);
+    e.poll(&pr(7)).await;
+    assert_eq!(
+        e.count(event::CHECKS_COMPLETED),
+        0,
+        "counted as the first again"
+    );
+    e.poll(&pr(7)).await;
+    assert_eq!(e.count(event::CHECKS_COMPLETED), 1);
+}
+
+#[tokio::test]
+async fn cut_off_run_list_with_a_running_run_pins() {
+    let mut e = env(&["o/r"]).await;
+    let head = sha('a');
+    all_checks_done(&mut e, &head).await;
+    let key = format!("/repos/o/r/actions/runs?head_sha={head}&per_page=100");
+    let next = format!("<{}{key}&page=2>; rel=\"next\"", e.fake.base_url());
+    let page = (runs(vec![wrun(1, "in_progress")]), Some(next));
+    e.fake.state.lock().unwrap().pages.insert(key, page);
+    let o = e.poll(&pr(7)).await;
+    assert_eq!(o.truncated, 1);
+    assert!(o.pin_min);
+    assert_eq!(e.count(event::CHECKS_COMPLETED), 0);
+}
+
+#[tokio::test]
+async fn check_runs_are_asked_for_the_latest_only() {
+    let mut e = env(&["o/r"]).await;
+    let head = sha('a');
+    all_checks_done(&mut e, &head).await;
+    set_head_runs(&e.fake, "o/r", &head, runs(vec![]));
+    e.poll(&pr(7)).await;
+    let q: Vec<String> = e
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.ends_with("/check-runs"))
+        .filter_map(|r| r.query)
+        .collect();
+    assert!(!q.is_empty());
+    assert!(q.iter().all(|q| q == "filter=latest&per_page=100"), "{q:?}");
+}
+
+#[tokio::test]
+async fn new_head_in_the_same_second_wakes_the_pull() {
+    let mut e = env(&["o/r"]).await;
+    e.repo_with(json!([pull(7, "open", T1, &sha('a'))]));
+    e.baseline().await;
+    e.fake
+        .set_pulls("o/r", json!([pull(7, "open", T1, &sha('b'))]));
+    let o = e.poll(&repo()).await;
+    assert_eq!(o.wake, [pr(7)]);
 }
