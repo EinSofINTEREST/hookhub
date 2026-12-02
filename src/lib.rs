@@ -1,3 +1,4 @@
+pub mod api;
 pub mod base64;
 pub mod cli;
 pub mod config;
