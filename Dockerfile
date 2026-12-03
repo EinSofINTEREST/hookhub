@@ -16,7 +16,7 @@ RUN apt-get update \
     && useradd --create-home --uid 1000 hookhub
 COPY --from=build /src/target/release/hookhub /usr/local/bin/hookhub
 USER hookhub
-# the compose file runs with the host uid, which has no passwd entry, so HOME is fixed here
+# default for plain `docker run` with an arbitrary uid (no passwd entry); compose overrides it with the host HOME
 ENV HOME=/home/hookhub
 ENTRYPOINT ["hookhub"]
 CMD ["daemon"]

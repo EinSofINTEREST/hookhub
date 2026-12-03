@@ -5,13 +5,14 @@ services:
     network_mode: host
     user: "${HOOKHUB_UID:-1000}:${HOOKHUB_GID:-1000}"
     environment:
-      HOME: /home/hookhub
+      # same HOME and mount paths as the host, so absolute paths (webhook secret_file) resolve in the container
+      HOME: ${HOME}
     env_file:
       - path: .env
         required: false
     volumes:
-      - ${HOME}/.config/hookhub:/home/hookhub/.config/hookhub:ro
-      - ${HOME}/.local/state/hookhub:/home/hookhub/.local/state/hookhub
+      - ${HOME}/.config/hookhub:${HOME}/.config/hookhub:ro
+      - ${HOME}/.local/state/hookhub:${HOME}/.local/state/hookhub
     restart: unless-stopped
-    # the daemon waits up to 10 s for open requests plus a running poll
-    stop_grace_period: 30s
+    # 10 s for open API requests, then the poll in progress finishes first (one target = several requests, each up to 30 s)
+    stop_grace_period: 90s

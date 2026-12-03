@@ -202,7 +202,7 @@ To change the log level under systemd, add `Environment=HOOKHUB_LOG=debug` to th
 
 ### 5. Docker Compose
 
-`compose.yaml` builds the image and runs the daemon with your host user, mounting `~/.config/hookhub` (read-only) and `~/.local/state/hookhub` into the container. Create both before the first start, otherwise Docker creates the missing directories owned by root:
+`compose.yaml` builds the image and runs the daemon with your host user, mounting `~/.config/hookhub` (read-only) and `~/.local/state/hookhub` into the container at the same paths as on the host (the container's `HOME` is your `HOME`). A webhook subscription's `--secret-file` is opened by the daemon with the path you gave the CLI, so keep that file under `~/.config/hookhub`. Create both before the first start, otherwise Docker creates the missing directories owned by root:
 
 ```sh
 # ~/.config/hookhub/config.toml must exist (Quick start step 2)
