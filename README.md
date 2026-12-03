@@ -129,6 +129,10 @@ The CLI finds the daemon through `HOOKHUB_API_URL` (loopback `http://` only), el
 
 Exit codes: 0 success, 1 daemon error (5xx) or other transport failure, 2 argument or configuration error, 3 daemon not reachable, 4 API rejected the request (4xx, message on stderr), 5 authentication failed (401).
 
+## HTTP API
+
+The daemon describes its `/v1` API itself: open `http://127.0.0.1:8790/docs` (your `api.bind`/`api.port`) in a browser for Swagger UI, or fetch the OpenAPI document from `/openapi.json`. Both are served without a token. To try requests from Swagger UI, click **Authorize** and paste the API token (the contents of the token file above).
+
 ## Running as a service
 
 `hookhub daemon` runs in the foreground, logs to stderr and stops cleanly on SIGTERM or SIGINT (a running GitHub poll finishes first; waiting long-polls are answered at once with no events, the daemon waits up to 10 s for other open requests and closes whatever is left when the process exits); it exits 2 when startup fails and 1 when it fails after startup. Only one daemon runs per state directory (`${XDG_STATE_HOME:-~/.local/state}/hookhub/daemon.lock`); a second one exits with code 2. hookhub does not install a service for you; the steps below are manual.

@@ -7,7 +7,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use utoipa::IntoParams;
 
+use super::openapi::{ErrorBody, EventPage, EventSchema};
 use super::subscriptions::missing;
 use super::{ApiError, ApiState, GITHUB_LOGIN_META, Inner, blocking, path, query};
 use crate::event::Event;
@@ -18,23 +20,41 @@ const LIMIT_DEFAULT: usize = 100;
 const LIMIT_MAX: usize = 1000;
 const SCAN_BATCH: usize = 500;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(super) struct PollQuery {
+    /// Acknowledges every event up to this seq first.
     after: Option<i64>,
+    /// Seconds to wait for a matching event, at most 60.
     #[serde(default)]
     wait: u64,
+    /// Events to return, at most 1000 (default 100).
     limit: Option<usize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(super) struct GetQuery {
+    /// Include the original payload.
     #[serde(default)]
     raw: bool,
 }
 
 /// Long-poll: `after` acks, filtered-out events are skipped without an ack (design §6, §7).
+#[utoipa::path(
+    get,
+    path = "/v1/subscriptions/{name}/events",
+    params(("name" = String, Path, description = "Subscription name"), PollQuery),
+    responses(
+        (status = 200, description = "Matching events after the cursor (may be empty)", body = EventPage),
+        (status = 400, description = "Invalid query", body = ErrorBody),
+        (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 404, description = "No such subscription", body = ErrorBody),
+        (status = 409, description = "Not a stream subscription", body = ErrorBody),
+    ),
+)]
 pub(super) async fn poll(
     State(state): State<ApiState>,
     name: Result<Path<String>, PathRejection>,
@@ -196,6 +216,17 @@ fn scan(store: &Store, name: &str, limit: usize, scan_limit: usize) -> Result<Sc
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/events/{key}",
+    params(("key" = String, Path, description = "Event seq or event id"), GetQuery),
+    responses(
+        (status = 200, description = "The event", body = EventSchema),
+        (status = 400, description = "Invalid query", body = ErrorBody),
+        (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 404, description = "No such event", body = ErrorBody),
+    ),
+)]
 pub(super) async fn get(
     State(state): State<ApiState>,
     key: Result<Path<String>, PathRejection>,

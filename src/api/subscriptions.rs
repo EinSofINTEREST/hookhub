@@ -11,7 +11,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use utoipa::{IntoParams, ToSchema};
 
+use super::openapi::{ErrorBody, FilterSchema, SubscriptionList, SubscriptionView};
 use super::{ApiError, ApiState, blocking, json_body, path, query};
 use crate::event::{Filter, watch_target};
 use crate::store::{NewSubscription, Store, Subscription};
@@ -24,30 +26,42 @@ const SECRET_HEAD_BYTES: u64 = 256;
 const UNWATCHED_WARNING: &str =
     "resource does not name a single repository; only already-watched repositories match";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PutBody {
+pub(super) struct PutBody {
     #[serde(default)]
+    #[schema(value_type = FilterSchema)]
     filter: Filter,
     sink: Sink,
+    /// Seconds without a poll before the subscription is removed; `null` = never.
     ttl_secs: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-enum Sink {
+pub(super) enum Sink {
     // A struct variant: serde ignores unknown fields next to the tag of a unit variant.
     Stream {},
-    Webhook { url: String, secret_file: String },
+    /// `secret_file`: absolute path of a mode-600 file starting with `whsec_`.
+    Webhook {
+        url: String,
+        secret_file: String,
+    },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(super) struct PutQuery {
+    /// Replace an existing subscription with a different definition.
     #[serde(default)]
     replace: bool,
 }
 
+#[utoipa::path(get, path = "/v1/subscriptions", responses(
+    (status = 200, description = "All subscriptions", body = SubscriptionList),
+    (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+))]
 pub(super) async fn list(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     let s = state.inner.clone();
     blocking(move || {
@@ -57,6 +71,12 @@ pub(super) async fn list(State(state): State<ApiState>) -> Result<Json<Value>, A
     .await
 }
 
+#[utoipa::path(get, path = "/v1/subscriptions/{name}", params(("name" = String, Path, description = "Subscription name")), responses(
+    (status = 200, description = "The subscription", body = SubscriptionView),
+    (status = 400, description = "Invalid path", body = ErrorBody),
+    (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+    (status = 404, description = "No such subscription", body = ErrorBody),
+))]
 pub(super) async fn get(
     State(state): State<ApiState>,
     name: Result<Path<String>, PathRejection>,
@@ -66,6 +86,12 @@ pub(super) async fn get(
     blocking(move || Ok(Json(view(&existing(&s.store, &name)?)))).await
 }
 
+#[utoipa::path(delete, path = "/v1/subscriptions/{name}", params(("name" = String, Path, description = "Subscription name")), responses(
+    (status = 204, description = "Deleted"),
+    (status = 400, description = "Invalid path", body = ErrorBody),
+    (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+    (status = 404, description = "No such subscription", body = ErrorBody),
+))]
 pub(super) async fn delete(
     State(state): State<ApiState>,
     name: Result<Path<String>, PathRejection>,
@@ -84,6 +110,19 @@ pub(super) async fn delete(
     .await
 }
 
+#[utoipa::path(
+    put,
+    path = "/v1/subscriptions/{name}",
+    params(("name" = String, Path, description = "Subscription name"), PutQuery),
+    request_body = PutBody,
+    responses(
+        (status = 200, description = "Already existed with this definition, or replaced", body = SubscriptionView),
+        (status = 201, description = "Created", body = SubscriptionView),
+        (status = 400, description = "Invalid name, query, body, filter, sink or secret file", body = ErrorBody),
+        (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 409, description = "Exists with a different definition (`conflict`) or would exceed github.max_repos (`repo_limit`)", body = ErrorBody),
+    ),
+)]
 pub(super) async fn put(
     State(state): State<ApiState>,
     name: Result<Path<String>, PathRejection>,
