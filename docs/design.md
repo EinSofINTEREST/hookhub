@@ -576,9 +576,9 @@ days = 30
   | Pull requests | `pulls`, `pulls/{n}/reviews`, `pulls/comments` |
   | Issues | `issues/comments` (PR 코멘트도 이 경로) |
   | Actions | `actions/runs` (fallback 시 `actions/runs/{id}/jobs`) |
-  | Checks | `commits/{sha}/check-runs` — **fine-grained PAT 권한표에서 확인되지 않음 [미확인] S10** |
+  | (Checks 권한 없음) | `commits/{sha}/check-runs` — fine-grained PAT 의 권한 목록에 Checks 가 없다. 이 권한 없이도 **공개 저장소** 에서는 읽힌다 (S10, 2026-12-03 실호출). 비공개 저장소는 미확인 |
 
-  `GET /user` 는 토큰 소유자 조회라 별도 권한이 필요 없다 [미확인, S10 과 함께 확인].
+  `GET /user` 는 토큰 소유자 조회라 별도 권한이 필요 없다 (2026-12-03 실호출로 확인). 조직이 fine-grained PAT 의 만료 기간을 제한하면 (예: 366일 이하만 허용) 그 조직 저장소의 모든 요청이 403 이 된다 — 원인은 응답 본문의 `message` 에만 있고 hookhub 는 이를 "token cannot read this target" 으로만 기록한다.
 - 저장소 선택 밖의 저장소를 구독이 가리키면 404 → 해당 대상만 멈추고 `status` · 구독 `last_error` 에 "token cannot read owner/repo" 로 드러낸다.
 - 비밀 비노출: GitHub 토큰 · API 토큰 · webhook 비밀은 `Secret(String)` (`Debug`/`Display` = `"***"`). 요청 · 응답 헤더를 로그에 찍지 않는다 (API 는 경로 · 상태만 로그). webhook URL 은 `scheme://host` 만 로그.
 - 단일 인스턴스: 상태 디렉토리 `daemon.lock` 에 `std::fs::File::try_lock`.
@@ -746,7 +746,7 @@ dev-dependencies 는 `tokio` 의 `test-util` 기능 하나뿐이다 (가짜 서�
 | S7 | Monitor 만료 시 종료 방식과 직전 출력 전달 | **미확인** | 결과와 무관 (ack 가 다음 요청이라 최악은 한 배치 중복) |
 | S8 | runs 같은 날 ETag | 확인됨 (2026-12-02, 실호출): 304 | [1절](#1-폴링-전략) |
 | S9 | axum 기능 이름 | 기본 기능 사용으로 해소 (AgentWiki 선례) | — |
-| S10 | **fine-grained PAT 로 `commits/{sha}/check-runs` 를 읽을 수 있는가** (권한표에 check runs 엔드포인트 없음). 함께: Issues 권한으로 `issues/comments` (PR 코멘트 포함), `GET /user` | **미확인** — 스모크 (`tests/smoke.rs`) 에서 확인 | 안 되면: `check_run.completed` 를 v1 에서 빼고, `checks_completed` 를 **Actions 기준** 으로 만든다 — `GET /repos/{o}/{r}/actions/runs?head_sha={sha}` (Actions 권한) 의 run 이 ≥1 개이고 전부 `completed` 이며 2회 연속 성립. 필요하면 run 별 `GET …/actions/runs/{id}/jobs` 로 job 집계 (`data.counts`). 한계: Actions 밖 앱 (외부 CI · 리뷰 봇) 의 check 는 보이지 않는다. dedup_key 는 `…@{sha}:{max(run_id*1000+run_attempt)}` 꼴로 재실행을 구분 |
+| S10 | **fine-grained PAT 로 `commits/{sha}/check-runs` 를 읽을 수 있는가** (권한표에 check runs 엔드포인트 없음). 함께: Issues 권한으로 `issues/comments` (PR 코멘트 포함), `GET /user` | **공개 저장소에서 확인됨 (2026-12-03, `make smoke`)** — 권한 Metadata · Pull requests · Issues · Actions 읽기뿐인 fine-grained PAT (Checks 권한은 발급 화면에 없다) 로 `check-runs` 3건을 읽었고, `issues/comments` · `pulls/comments` · `pulls` · `actions/runs` · `GET /user` 도 읽혔으며 304 는 `used` 를 늘리지 않았다 (54 → 54). **비공개 저장소는 미확인** (공개 저장소의 check run 은 권한 없이도 읽힐 수 있다) | 비공개 저장소에서 안 되면: `check_run.completed` 를 v1 에서 빼고, `checks_completed` 를 **Actions 기준** 으로 만든다 — `GET /repos/{o}/{r}/actions/runs?head_sha={sha}` (Actions 권한) 의 run 이 ≥1 개이고 전부 `completed` 이며 2회 연속 성립. 필요하면 run 별 `GET …/actions/runs/{id}/jobs` 로 job 집계 (`data.counts`). 한계: Actions 밖 앱 (외부 CI · 리뷰 봇) 의 check 는 보이지 않는다. dedup_key 는 `…@{sha}:{max(run_id*1000+run_attempt)}` 꼴로 재실행을 구분 |
 | S11 | Standard Webhooks 명세 (standardwebhooks.com): 헤더 이름 · 서명 입력 `{id}.{timestamp}.{body}` · `v1,` 접두사 · `whsec_` 비밀 · 키 길이 권장 · 여러 서명 공백 구분 · 명세의 테스트 벡터 | **확인됨 (2026-12-02)** — 명세 원문과 참조 구현 (`standardwebhooks` 1.0.1) 에서 헤더 이름 · 서명 입력 · `v1,` 접두사 · `whsec_` 비밀 (뒤의 표준 base64 를 디코드한 바이트가 키, 권장 24~64 바이트) · 여러 서명의 공백 구분을 확인했다 | 참조 구현의 테스트 벡터를 단위 테스트로 고정. 수신자 허용 오차 300초는 명세가 아니라 참조 구현의 값 |
 | S12 | `needs:` 로 기다리는 job · 지연 시작 워크플로가 시작 전에 check run 으로 (queued) 보이는가 | **미확인** | 안 보이면 `checks_completed` 가 이를 수 있다 — 2회 연속 성립으로 완화. 부족하면 연속 성립 간격을 30초로 늘리거나 `actions/runs?head_sha=` 의 미완료 run 을 추가 조건으로 — **workflow run 완료 조건을 더해 완화한다** (2절 `checks_completed` 정의 2번. 두 번의 폴링 모두에서 아직 보이지 않는 워크플로는 막지 못한다) |
 | S13 | fine-grained PAT 의 저장소 선택 밖 저장소 요청이 404 인가 403 인가 | **미확인** | 둘 다 "token cannot read" 로 같은 처리 — 코드에서 두 상태를 같은 분기로 |
