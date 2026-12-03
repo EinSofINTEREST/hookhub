@@ -6,17 +6,27 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use utoipa::IntoParams;
 
+use super::openapi::{DeadLetterList, ErrorBody, Queued};
 use super::subscriptions::missing;
 use super::{ApiError, ApiState, blocking, path, query};
 use crate::store::{DeadLetter, Store};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(super) struct SubQuery {
+    /// Only the dead letters of this subscription.
     subscription: Option<String>,
 }
 
+#[utoipa::path(get, path = "/v1/dead-letters", params(SubQuery), responses(
+    (status = 200, description = "Dead letters, optionally of one subscription", body = DeadLetterList),
+    (status = 400, description = "Invalid query", body = ErrorBody),
+    (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+    (status = 404, description = "No such subscription", body = ErrorBody),
+))]
 pub(super) async fn list(
     State(state): State<ApiState>,
     q: Result<Query<SubQuery>, QueryRejection>,
@@ -41,6 +51,19 @@ pub(super) async fn list(
 }
 
 /// `202`: the attempt runs in the background; the row is replaced only after it.
+#[utoipa::path(
+    post,
+    path = "/v1/dead-letters/{id}/retry",
+    params(("id" = i64, Path, description = "Dead letter id")),
+    responses(
+        (status = 202, description = "Retry queued", body = Queued),
+        (status = 400, description = "Invalid path", body = ErrorBody),
+        (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 404, description = "No such dead letter or subscription", body = ErrorBody),
+        (status = 409, description = "Not a webhook subscription, or the event is no longer stored", body = ErrorBody),
+        (status = 503, description = "Webhook delivery is not running", body = ErrorBody),
+    ),
+)]
 pub(super) async fn retry(
     State(state): State<ApiState>,
     id: Result<Path<i64>, PathRejection>,
@@ -65,6 +88,16 @@ pub(super) async fn retry(
     queue(&state, vec![id])
 }
 
+#[utoipa::path(post, path = "/v1/dead-letters/retry", params(
+    ("subscription" = String, Query, description = "Subscription whose dead letters to retry"),
+), responses(
+    (status = 202, description = "Retries queued for every dead letter of the subscription", body = Queued),
+    (status = 400, description = "Invalid query or missing subscription", body = ErrorBody),
+    (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+    (status = 404, description = "No such subscription", body = ErrorBody),
+    (status = 409, description = "Not a webhook subscription", body = ErrorBody),
+    (status = 503, description = "Webhook delivery is not running", body = ErrorBody),
+))]
 pub(super) async fn retry_all(
     State(state): State<ApiState>,
     q: Result<Query<SubQuery>, QueryRejection>,

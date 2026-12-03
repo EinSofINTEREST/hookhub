@@ -2,6 +2,7 @@
 
 mod dead_letters;
 mod events;
+mod openapi;
 mod status;
 mod subscriptions;
 mod token;
@@ -20,6 +21,8 @@ use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::sync::{Notify, watch};
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
 use crate::config::{Github, Secret};
 use crate::delivery::webhook::Webhooks;
@@ -149,6 +152,8 @@ pub fn router(state: ApiState) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), auth))
+        // Docs stay outside auth so Swagger UI can load before the token is entered in Authorize.
+        .merge(SwaggerUi::new("/docs").url("/openapi.json", openapi::ApiDoc::openapi()))
         .with_state(state)
 }
 

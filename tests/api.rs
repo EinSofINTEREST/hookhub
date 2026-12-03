@@ -760,3 +760,117 @@ fn api_token_is_created_once_and_mode_checked() {
     );
     assert!(load_or_create_api_token(&tmp.0).is_err(), "directory");
 }
+
+#[tokio::test]
+async fn openapi_and_docs_are_served_without_a_token() {
+    let api = spawn().await;
+    let fetch = |path: &str| api.http.get(format!("{}{path}", api.base)).send();
+
+    let resp = fetch("/openapi.json").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let spec: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        spec["components"]["securitySchemes"]["bearer"]["scheme"],
+        "bearer"
+    );
+    // Nullable response fields are always present, so the spec marks them required.
+    let required = &spec["components"]["schemas"]["SubscriptionView"]["required"];
+    assert!(
+        required.as_array().unwrap().contains(&json!("ttl_secs")),
+        "{required}"
+    );
+    let retry = &spec["paths"]["/v1/dead-letters/retry"]["post"]["parameters"][0];
+    assert_eq!(
+        (&retry["name"], &retry["required"]),
+        (&json!("subscription"), &json!(true))
+    );
+
+    // `/docs` redirects to `/docs/`; reqwest follows it.
+    let resp = fetch("/docs").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.url().path().ends_with("/docs/"), "{}", resp.url());
+    let html = resp.text().await.unwrap();
+    assert!(html.contains("swagger-ui"), "{html}");
+
+    // Values of `href="..."` and `src="..."` (relative paths).
+    let parts: Vec<&str> = html.split('"').collect();
+    let assets: Vec<&str> = parts
+        .windows(2)
+        .filter(|w| w[0].ends_with(" href=") || w[0].ends_with(" src="))
+        .map(|w| w[1].trim_start_matches("./"))
+        .collect();
+    assert!(assets.contains(&"index.css"), "{assets:?}");
+    assert!(assets.iter().any(|a| a.ends_with(".js")), "{assets:?}");
+    assert!(assets.iter().any(|a| a.ends_with(".css")), "{assets:?}");
+    for asset in &assets {
+        let resp = fetch(&format!("/docs/{asset}")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{asset}");
+    }
+    let init = fetch("/docs/swagger-initializer.js")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let compact: String = init.split_whitespace().collect();
+    assert!(compact.contains(r#""url":"/openapi.json""#), "{init}");
+}
+
+/// `(method, path)` pairs registered in `router()`, read from its source so a new route cannot be
+/// left out of the spec. shortcut: only sees literal `.route("...", get(..).put(..))` calls; a route
+/// added another way (nest, route_service, macro) needs this parser extended.
+fn router_routes() -> std::collections::BTreeSet<(String, String)> {
+    let src = include_str!("../src/api/mod.rs");
+    let body = src.split("pub fn router(").nth(1).unwrap();
+    let body = body.split(".with_state(").next().unwrap();
+    let mut routes = std::collections::BTreeSet::new();
+    for chunk in body.split(".route(").skip(1) {
+        let path = chunk.split('"').nth(1).unwrap();
+        for method in ["get", "post", "put", "delete", "patch", "head", "options"] {
+            let call = format!("{method}(");
+            let found = chunk.match_indices(&call).any(|(i, _)| {
+                !chunk[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':')
+            });
+            if found {
+                routes.insert((method.to_string(), path.to_string()));
+            }
+        }
+    }
+    routes
+}
+
+#[tokio::test]
+async fn openapi_lists_every_route_of_the_router() {
+    let api = spawn().await;
+    let (status, spec) = api.get("/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let documented: std::collections::BTreeSet<(String, String)> = spec["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(path, ops)| {
+            ops.as_object()
+                .unwrap()
+                .keys()
+                .map(move |m| (m.clone(), path.clone()))
+        })
+        .collect();
+    let routed = router_routes();
+    assert_eq!(routed.len(), 10, "{routed:?}");
+    assert_eq!(documented, routed);
+
+    // The source-read list matches the live router: no documented route hits the fallback 404.
+    for (method, path) in &documented {
+        let path: Vec<&str> = path
+            .split('/')
+            .map(|seg| if seg.starts_with('{') { "1" } else { seg })
+            .collect();
+        let path = path.join("/");
+        let method = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
+        let (_, v) = api.send(method.clone(), &path, None).await;
+        assert_ne!(v["error"]["message"], "no such endpoint", "{method} {path}");
+    }
+}
