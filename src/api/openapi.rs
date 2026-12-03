@@ -74,7 +74,7 @@ pub(super) struct StatusBody {
 pub(super) struct FilterSchema {
     /// Globs, any may match. Empty = every kind.
     kinds: Vec<String>,
-    /// Glob such as `github:owner/repo#*`.
+    /// Glob such as `github/owner/repo/pr/*`.
     resource: Option<String>,
     actors: Vec<String>,
     exclude_actors: Vec<String>,
