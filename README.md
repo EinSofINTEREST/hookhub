@@ -143,7 +143,7 @@ Create a fine-grained personal access token used only by hookhub, with read-only
 | Pull requests | `pulls`, `pulls/{n}/reviews`, `pulls/comments` |
 | Issues | `issues/comments` (pull request comments use this path too) |
 | Actions | `actions/runs` |
-| Checks | `commits/{sha}/check-runs` (not yet confirmed to be in the fine-grained permission list) |
+| (none) | `commits/{sha}/check-runs` — fine-grained tokens offer no Checks permission; public repositories are readable without it (confirmed 2026-12-03), private repositories are unconfirmed |
 
 Store it in a file only you can read (commands: [Quick start](#quick-start) step 1).
 
