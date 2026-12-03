@@ -1,0 +1,18 @@
+services:
+  hookhub:
+    build: .
+    # the daemon refuses a non-loopback api.bind, so it shares the host's loopback instead of publishing a port
+    network_mode: host
+    user: "${HOOKHUB_UID:-1000}:${HOOKHUB_GID:-1000}"
+    environment:
+      # same HOME and mount paths as the host, so absolute paths (webhook secret_file) resolve in the container
+      HOME: ${HOME}
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ${HOME}/.config/hookhub:${HOME}/.config/hookhub:ro
+      - ${HOME}/.local/state/hookhub:${HOME}/.local/state/hookhub
+    restart: unless-stopped
+    # 10 s for open API requests, then the poll in progress finishes first (one target = several requests, each up to 30 s)
+    stop_grace_period: 90s
