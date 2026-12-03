@@ -200,6 +200,22 @@ loginctl show-user "$USER" -p Linger     # expect Linger=yes
 
 To change the log level under systemd, add `Environment=HOOKHUB_LOG=debug` to the `[Service]` section and restart.
 
+### 5. Docker Compose
+
+`compose.yaml` builds the image and runs the daemon with your host user, mounting `~/.config/hookhub` (read-only) and `~/.local/state/hookhub` into the container. Create both before the first start, otherwise Docker creates the missing directories owned by root:
+
+```sh
+# ~/.config/hookhub/config.toml must exist (Quick start step 2)
+install -d -m 700 ~/.local/state/hookhub
+HOOKHUB_UID=$(id -u) HOOKHUB_GID=$(id -g) docker compose up -d --build
+docker compose logs -f     # logs
+docker compose down        # stop
+```
+
+`HOOKHUB_UID` and `HOOKHUB_GID` must be set again on every `docker compose` command that creates the container (they default to 1000). A token in `.env` next to `compose.yaml` (`HOOKHUB_GITHUB_TOKEN=...`) is passed to the daemon; `github.token_file` under `~/.config/hookhub` works too. `github.token_command` runs inside the container, where only `hookhub` is installed, so a command such as `gh auth token` does not work there. The mounts use the default directories; if your shell sets `XDG_CONFIG_HOME` or `XDG_STATE_HOME`, change the host side of the two `volumes` entries to match, or the CLI will not find the daemon's API token.
+
+The container uses host networking so the daemon can listen on the host's loopback (`api.bind` must stay a loopback address), which makes this Linux only. Do not run it together with the systemd service: both would use the same state directory lock and the same port.
+
 ## Build and test
 
 Requires the toolchain pinned in `rust-toolchain.toml` (installed by rustup), plus `cargo-nextest` and `cargo-llvm-cov` for the test targets.
